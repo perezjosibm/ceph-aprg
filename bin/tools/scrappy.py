@@ -796,12 +796,31 @@ class Scrappy:
             tracker = index[1]
             set1 = set(tracker_count[tracker])
             set2 = set(tracker_count["GENERIC"])
-            # Remove all the jobs in info from GENERIC
+            # Remove all the jobs in info from GENERIC: but when doing so, we
+            # need to be careful to not remove jobs that are already in the
+            # GENERIC tracker, as they might be relevant for the generic issue.
+            # So we need to calculate the difference between the two sets and
+            # only remove those jobs from GENERIC that are not in the current
+            # tracker. If the difference is empty, we don't need to do
+            # anything, as all the jobs in the current tracker are already in
+            # GENERIC. In that case, we use the first tracker found in the
+            # ordered_issues list as the most specific one, and we don't remove
+            # any jobs from GENERIC. This way, we ensure that we only keep the
+            # most specific tracker for each job, and we don't lose any
+            # relevant information.
             try:
                 _diff = list(set2 - set1)
-                tracker_count["GENERIC"] = {
-                    job: tracker_count["GENERIC"][job] for job in _diff
-                }
+                if not _diff:
+                    logger.debug(
+                        f"No difference between GENERIC and {tracker}, keeping all jobs in GENERIC"
+                    )
+                else:
+                    logger.debug(
+                        f"Removing jobs {', '.join(_diff)} from GENERIC tracker, as they are already in {tracker}"
+                    )
+                    tracker_count["GENERIC"] = {
+                        job: tracker_count["GENERIC"][job] for job in _diff
+                    }
             except Exception as e:
                 logger.error(
                     f"Error while calculating set difference for tracker {tracker}: ({set1} - {set2}): {e}"

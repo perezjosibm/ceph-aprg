@@ -2,6 +2,12 @@
   "osd":
   [
     {
+      "tracker": "82533",
+      "pattern": [ "void crimson::os::seastore::Cache::laddr_index_erase(crimson::os::seastore::CachedExtentRef): Assertion `lref.laddr_index_hook.is_linked()' failed"],
+        "description": "laddr_index_erase",
+        "status": "open"
+    },
+    {
       "tracker": "80968",
       "pattern": [ "void seastar::future_state<U>::set(U&&).*Assertion `_u.st == state::future' failed."],
         "description": "",
