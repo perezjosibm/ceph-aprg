@@ -39,7 +39,26 @@
 #   OSD_MODE    auto | crimson | classic  (default auto)
 #   CEPH_BIN    path to the ceph binary  (default /ceph/build/bin/ceph)
 #
-# TODO: find out what do we need to do to follow the convention in monitoring/crimson/vstart-monitoring.sh
+# Following the monitoring/crimson/vstart-monitoring.sh convention
+# ------------------------------------------------------------------
+# That script scrapes crimson's *native* Seastar endpoint, one target per OSD
+# at crimson_prometheus_port_base + osd id, labelled ceph_daemon="osd.<id>".
+# The in-tree dashboard (monitoring/crimson/crimson-osd.json) depends on that
+# label: every panel filters {ceph_daemon=~"$osd"}, and $osd is itself defined
+# as label_values(osd_reactor_utilization, ceph_daemon). A scrape without it
+# renders an empty dashboard.
+#
+# prometheus/prometheus.yml now carries a matching "crimson-osd" job. For it to
+# resolve, start vstart with:
+#
+#   -o 'crimson_prometheus_port_base = 9400'
+#   -o 'crimson_prometheus_address = 0.0.0.0'
+#
+# 0.0.0.0 matters here: prometheus runs in its own container, so a loopback
+# bind would be unreachable. (vstart-monitoring.sh rewrites 0.0.0.0 to
+# 127.0.0.1 because its Prometheus shares the host network -- that rewrite is
+# wrong for this compose topology, so its generated target file cannot be
+# reused verbatim; targets must use the "ceph" service name.)
 # =============================================================================
 
 services:
@@ -70,14 +89,32 @@ services:
       - NET_ADMIN        # interface stats
       - SYS_NICE         # taskset / nice
       #  Grant capabilities for low-level block manipulation
-      - SYS_ADMIN  # Often required for mounting filesystems inside the container
+      - SYS_ADMIN  # mounting filesystems; largely inert in a rootless userns
       - SYS_RAWIO  # Required for raw block device manipulation/ioctls
+      - IPC_LOCK   # SPDK/DPDK hugepage mlock
     # Handle SELinux restrictions if enabled on your host
     security_opt:
       - label=disable
+      # NOTE: this blocks setuid elevation, i.e. `sudo` *inside* the container
+      # will not work. That is intentional here; drop this line if a vstart or
+      # teuthology helper needs to shell out to sudo.
       - no-new-privileges:true
-    privileged: true
+    # privileged: true
+    #   Removed deliberately. `privileged` overrides the cap_drop/cap_add list
+    #   above (podman grants every available capability), so the careful
+    #   enumeration became a no-op. It also does not help with device access
+    #   under rootless podman: the kernel still enforces DAC on the host device
+    #   node against your real uid, and namespaced CAP_SYS_RAWIO / CAP_SYS_ADMIN
+    #   cannot override that. Access is granted on the host instead -- see the
+    #   "devices:" note below.
+    #   Re-add only if you go back to running this stack via `sudo podman`.
+    #
+    # keep-groups is podman-specific (plain `docker compose` rejects it). It
+    # preserves the host supplementary GIDs inside the user namespace, which is
+    # what carries the `cephdev` group through to the container.
     group_add: ["keep-groups"]
+    ulimits:
+      memlock: -1   # SPDK/DPDK pin hugepages
     environment:
       OSD_COUNT:  "${OSD_COUNT:-0}"
       OSD_MODE:   "${OSD_MODE:-auto}"
@@ -101,50 +138,43 @@ services:
         # The OSDs will be created on the host in a Docker-managed volume, not in your source tree.
       #- ceph-data:/ceph/build
     
-      # Block volumes from the host o05:
-      # /dev/nvme1n1p2,/dev/nvme2n1p2,/dev/nvme3n1p2,/dev/nvme4n1p2,/dev/nvme6n1p2,/dev/nvme7n1p2,/dev/nvme8n1p2,/dev/nvme9n1p2
-      - type: bind
-        source: /dev/nvme1n1p2
-        target: /dev/nvme1n1p2
-        read_only: false
-      - type: bind
-        source: /dev/nvme2n1p2
-        target: /dev/nvme2n1p2
-        read_only: false
-      - type: bind
-        source: /dev/nvme3n1p2
-        target: /dev/nvme3n1p2
-        read_only: false
-      - type: bind
-        source: /dev/nvme4n1p2
-        target: /dev/nvme4n1p2
-        read_only: false
-      - type: bind
-        source: /dev/nvme6n1p2
-        target: /dev/nvme6n1p2
-        read_only: false
-      - type: bind
-        source: /dev/nvme7n1p2
-        target: /dev/nvme7n1p2
-        read_only: false
-      - type: bind
-        source: /dev/nvme8n1p2
-        target: /dev/nvme8n1p2
-        read_only: false
-      - type: bind
-        source: /dev/nvme9n1p2
-        target: /dev/nvme9n1p2
-        read_only: false
-      #  Map the host devices into the container: did not work on latest
-    # devices:
-    #   - "/dev/nvme1n1p2:/dev/nvme1n1p2:rwm"
-    #   - "/dev/nvme2n1p2:/dev/nvme2n1p2:rwm"
-    #   - "/dev/nvme3n1p2:/dev/nvme3n1p2:rwm"
-    #   - "/dev/nvme4n1p2:/dev/nvme4n1p2:rwm"
-    #   - "/dev/nvme6n1p2:/dev/nvme6n1p2:rwm"
-    #   - "/dev/nvme7n1p2:/dev/nvme7n1p2:rwm"
-    #   - "/dev/nvme8n1p2:/dev/nvme8n1p2:rwm"
-    #   - "/dev/nvme9n1p2:/dev/nvme9n1p2:rwm"
+      # NOTE: the NVMe partitions used to be bind-mounted here as `type: bind`
+      # entries. That mounts the device inode but skips the device-cgroup
+      # setup, so it is not the right mechanism -- they now live under
+      # `devices:` below.
+
+    # -------------------------------------------------------------------------
+    # Block devices from the host o05.
+    #
+    # These previously "did not work" because of host permissions, not because
+    # of this syntax: the partitions are `brw-rw---- root:disk` and this is a
+    # *rootless* podman. The container process runs with your real uid, so the
+    # kernel denies open() no matter which capabilities are granted here --
+    # which is why `sudo podman` was the only thing that worked.
+    #
+    # Grant access on the host once (survives reboot via udev):
+    #
+    #   sudo groupadd -f cephdev
+    #   sudo usermod -aG cephdev $USER        # re-login for this to take effect
+    #   sudo tee /etc/udev/rules.d/99-ceph-aprg.rules >/dev/null <<'EOF'
+    #   KERNEL=="nvme[1-9]n1p2", GROUP="cephdev", MODE="0660"
+    #   EOF
+    #   sudo udevadm control --reload
+    #   sudo udevadm trigger --subsystem-match=block
+    #
+    # A dedicated group is used rather than `disk`, which would grant every
+    # block device on the box including the root disk. `group_add:
+    # ["keep-groups"]` above is what carries the group into the user namespace.
+    # -------------------------------------------------------------------------
+    devices:
+      - "/dev/nvme1n1p2:/dev/nvme1n1p2:rwm"
+      - "/dev/nvme2n1p2:/dev/nvme2n1p2:rwm"
+      - "/dev/nvme3n1p2:/dev/nvme3n1p2:rwm"
+      - "/dev/nvme4n1p2:/dev/nvme4n1p2:rwm"
+      - "/dev/nvme6n1p2:/dev/nvme6n1p2:rwm"
+      - "/dev/nvme7n1p2:/dev/nvme7n1p2:rwm"
+      - "/dev/nvme8n1p2:/dev/nvme8n1p2:rwm"
+      - "/dev/nvme9n1p2:/dev/nvme9n1p2:rwm"
 
     ports:
       # Bind every port to 127.0.0.1 (loopback only) so they are reachable
@@ -152,6 +182,11 @@ services:
       - "127.0.0.1:41000:41000"   # Ceph dashboard- not build
       - "127.0.0.1:9100:9100"     # node_exporter
       - "127.0.0.1:9500:9500"     # ceph_osd_exporter
+      # Crimson's native Seastar metrics endpoints, one per OSD at
+      # crimson_prometheus_port_base + osd id. Only needed to browse them from
+      # the host; the prometheus container reaches them over the compose
+      # network as ceph:9400.. regardless. Extend the range for more OSDs.
+      - "127.0.0.1:9400-9402:9400-9402"
     networks:
       - ceph-mon
     stdin_open: true
