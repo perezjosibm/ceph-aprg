@@ -257,6 +257,18 @@
       "status": "open"
     },
     {
+      "tracker": "83454",
+      "pattern": [ "crimson_repair_test.py",  "in with_pg_state", "AssertionError"],
+      "description": "",
+      "status": "open"
+    },
+    {
+      "tracker": "83450",
+      "pattern": [ "tasks.crimson_scrub_test:test_repair_corrupted_obj:", "stderr:admin_socket: invalid command" ],
+      "description": "",
+      "status": "open"
+    },
+    {
       "tracker": "81515",
       "pattern": [ "perf_monitoring.py" ],
       "description": "",

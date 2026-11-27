@@ -38,6 +38,8 @@
 #   OSD_COUNT   number of OSDs (default 0 = auto-detect)
 #   OSD_MODE    auto | crimson | classic  (default auto)
 #   CEPH_BIN    path to the ceph binary  (default /ceph/build/bin/ceph)
+#
+# TODO: find out what do we need to do to follow the convention in monitoring/crimson/vstart-monitoring.sh
 # =============================================================================
 
 services:
@@ -147,7 +149,7 @@ services:
     ports:
       # Bind every port to 127.0.0.1 (loopback only) so they are reachable
       # from your local browser but not exposed on a public interface.
-      - "127.0.0.1:41000:41000"   # Ceph dashboard
+      - "127.0.0.1:41000:41000"   # Ceph dashboard- not build
       - "127.0.0.1:9100:9100"     # node_exporter
       - "127.0.0.1:9500:9500"     # ceph_osd_exporter
     networks:
@@ -195,6 +197,7 @@ services:
   # Grafana
   # Source: registry.redhat.io/rhel8/grafana
   # Opens the browser-facing dashboard on http://127.0.0.1:3000
+  # Tested I can access from local laptop via ssh tunnel 
   # ---------------------------------------------------------------------------
   grafana:
     image: registry.redhat.io/rhel8/grafana:latest
