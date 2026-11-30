@@ -82,10 +82,27 @@ services:
     hostname: ceph-aprg
     # Run as non-root where possible; vstart requires some privileges.
     # Drop all capabilities then add back only what is needed.
-    cap_drop:
-      - ALL
+    # Capabilities.
+    #
+    # Do NOT add `cap_drop: ALL` here. Doing so removes CAP_CHOWN,
+    # CAP_DAC_OVERRIDE, CAP_FOWNER, CAP_FSETID and CAP_SETFCAP, which rpm needs
+    # to unpack a package. dnf then fails with errors that look like disk or
+    # SELinux problems but are not:
+    #   error: unpacking of archive failed on file /usr/lib64/libsepol.so.2;...:
+    #          cpio: open failed - Permission denied
+    #   error: unpacking of archive failed on file /usr/bin/ccmake;...:
+    #          cpio: open failed - No such file or directory
+    # Quick check from the host:
+    #   podman exec ceph-aprg sh -c 'touch /tmp/t && chown 1:1 /tmp/t'
+    # "Operation not permitted" as root means CAP_CHOWN is missing.
+    #
+    # Podman's default capability set is already a reduced set (not "all") and
+    # covers what rpm needs, so we start from it and only add the extras this
+    # workload wants. Under rootless podman these caps are namespaced anyway:
+    # they grant nothing on the host, so dropping them buys little while
+    # breaking package management.
     cap_add:
-      - SYS_PTRACE      # perf / gdb
+      - SYS_PTRACE       # perf / gdb
       - NET_ADMIN        # interface stats
       - SYS_NICE         # taskset / nice
       #  Grant capabilities for low-level block manipulation
@@ -95,12 +112,11 @@ services:
     # Handle SELinux restrictions if enabled on your host
     security_opt:
       - label=disable
-      # NOTE: this blocks setuid elevation, i.e. `sudo` *inside* the container
-      # will not work. That is intentional here; drop this line if a vstart or
-      # teuthology helper needs to shell out to sudo.
-      - no-new-privileges:true
+      # no-new-privileges is deliberately NOT set: it blocks setuid elevation,
+      # so `sudo` inside the container stops working, and install-deps.sh and
+      # several qa helpers shell out to sudo.
     # privileged: true
-    #   Removed deliberately. `privileged` overrides the cap_drop/cap_add list
+    #   Removed deliberately. `privileged` overrides the cap_add list
     #   above (podman grants every available capability), so the careful
     #   enumeration became a no-op. It also does not help with device access
     #   under rootless podman: the kernel still enforces DAC on the host device
