@@ -214,14 +214,12 @@ services:
         source: ./prometheus/prometheus.yml
         target: /etc/prometheus/prometheus.yml
         read_only: true
-        bind:
-          selinux: Z
+        # bind:
+        #   selinux: Z
       - type: bind
         source: "${PROMETHEUS_DATA:-/tmp/prometheus-data}"
         target: /prometheus
         read_only: false
-        bind:
-          selinux: Z
       # If version of podman-compose do not support long options, use this instead:
       # - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro,Z
       # - prometheus-data:/prometheus
@@ -232,6 +230,10 @@ services:
     depends_on:
       - ceph
     restart: unless-stopped
+    # Handle SELinux restrictions if enabled on your host
+    security_opt:
+      - label=disable
+      - no-new-privileges:true
 
   # ---------------------------------------------------------------------------
   # Grafana
