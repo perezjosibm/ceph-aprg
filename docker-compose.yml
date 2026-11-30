@@ -213,7 +213,8 @@ services:
       - "--web.enable-lifecycle"
     volumes:
       - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
-      - "${PROMETHEUS_DATA:-/tmp/prometheus-data}:/prometheus:rw"
+      - prometheus-data:/prometheus:rw
+      # - "${PROMETHEUS_DATA:-/tmp/prometheus-data}:/prometheus:rw"
       # - type: bind
       #   source: ./prometheus/prometheus.yml
       #   target: /etc/prometheus/prometheus.yml
@@ -226,7 +227,6 @@ services:
       #   read_only: false
       # # If version of podman-compose do not support long options, use this instead:
       # # - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro,Z
-      # # - prometheus-data:/prometheus
     ports:
       - "127.0.0.1:9090:9090"
     networks:
