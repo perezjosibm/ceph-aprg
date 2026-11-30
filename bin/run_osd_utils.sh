@@ -437,7 +437,8 @@ fun_run_fixed_bal_tests() {
                 if [ "$OSD_TYPE" == "classic" ]; then
                     title="(${OSD_TYPE}) $NUM_OSD OSD classic, fixed ${FIO_SPEC}"
                     cmd="MDS=0 MON=1 OSD=${NUM_OSD} MGR=1  taskset -ac '${test_row[vstart_cpu_set]}' /ceph/src/vstart.sh\
-                        --new -x --localhost --without-dashboard --redirect-output ${osd_be_table[blue]} ${test_row[store_devs]} --no-restart"
+                        --new -x --localhost --without-dashboard --redirect-output ${osd_be_table[blue]} ${test_row[store_devs]}\
+                        --no-restart"
                     # -- disabling this
                     test_name="${OSD_TYPE}_${NUM_OSD}osd_${FIO_SPEC}_${SUFFIX}"
 
@@ -446,9 +447,11 @@ fun_run_fixed_bal_tests() {
                     # Default does not respect the balance test_row[vstart_cpu_set], but balanced does
                     # # Disabling taskset for Crimson
                     #cmd="MDS=0 MON=1 OSD=${NUM_OSD} MGR=1 taskset -ac '${test_row[vstart_cpu_set]}' /ceph/src/vstart.sh\
+                    # TODO: will need FCM options here eventually
                     cmd="MDS=0 MON=1 OSD=${NUM_OSD} MGR=1 /ceph/src/vstart.sh\
                         --new -x --localhost --without-dashboard --redirect-output ${osd_be_table[${OSD_TYPE}]} ${test_row[store_devs]}\
-                        --crimson ${bal_ops_table[${BAL_KEY}]} --crimson-smp ${NUM_REACTORS} --no-restart"
+                        --crimson ${bal_ops_table[${BAL_KEY}]} --crimson-smp ${NUM_REACTORS}\
+                        -o 'crimson_prometheus_port_base = 9400' -o 'crimson_prometheus_address = 0.0.0.0' --no-restart"
 
                         # " --valgrind_osd 'memcheck'"
 
