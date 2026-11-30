@@ -220,6 +220,8 @@ services:
         source: "${PROMETHEUS_DATA:-/tmp/prometheus-data}"
         target: /prometheus
         read_only: false
+        bind:
+          selinux: Z
       # If version of podman-compose do not support long options, use this instead:
       # - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro,Z
       # - prometheus-data:/prometheus
