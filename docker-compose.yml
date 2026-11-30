@@ -213,7 +213,29 @@ services:
       - "--web.enable-lifecycle"
     volumes:
       - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
-      - prometheus-data:/prometheus:rw
+      # Rootless podman gotcha. A named volume is created owned by the
+      # container's root (host uid 1115 here), but this image runs as its
+      # built-in USER nobody (container uid 65534 -> host uid 1148573). That
+      # uid only gets "other" permissions on the volume, so Prometheus dies at
+      # startup with:
+      #   open /prometheus/queries.active: permission denied
+      #   panic: Unable to create mmap-ed active query log
+      #
+      # The ":U" below asks podman to recursively chown the volume to the
+      # container's uid/gid on mount. NOTE: the podman-compose on o05 silently
+      # drops this option (verify with:
+      #   podman inspect prometheus --format '{{range .Mounts}}{{.Options}}{{end}}'
+      # -- if you do not see "U", it was ignored). When that happens, chown the
+      # volume once from inside the user namespace:
+      #
+      #   podman unshare chown -R 65534:65534 \
+      #     "$(podman volume inspect ceph-aprg_prometheus-data --format '{{.Mountpoint}}')"
+      #
+      # Re-run that if the volume is ever deleted and recreated. The
+      # alternative is to run the container as container-root with
+      # user: "0" (harmless under rootless podman, since that is just your
+      # unprivileged host uid) -- but that gives up running as nobody.
+      - prometheus-data:/prometheus:rw,U
       # - "${PROMETHEUS_DATA:-/tmp/prometheus-data}:/prometheus:rw"
       # - type: bind
       #   source: ./prometheus/prometheus.yml
