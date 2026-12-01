@@ -93,6 +93,11 @@ class BalancedOSDRunner:
             PerfTestPlan  # = PerfTestPlan()  # will be loaded from JSON
         )
         self.dry_run = False
+        # Reuse a cluster that is already running instead of creating one with
+        # vstart.sh (-x).  Between cells of the test matrix only the pool is
+        # recreated, and the cluster is left running at the end.  Mirrors
+        # REUSE_CLUSTER in run_osd_utils.sh.
+        self.reuse_cluster = False
         self.regen = True  # always regenerate the .fio jobs by default
         self.fio_pid = 0
         self.pid_watchdog = 0
@@ -650,21 +655,50 @@ class BalancedOSDRunner:
         self.test_name = test_name
         self.run_body(cfg, title, test_name, cmd)
 
-    def run_body(self, cfg, title, test_name, cmd) -> bool:
-        """
-        Run the test body for a given configuration and parameters
-        """
-        self.log_color(f"== Title: {title} Test name: {test_name} ==")
+    def reusing_cluster(self) -> bool:
+        """True when the caller asked to reuse an already-running cluster (-x).
 
-        # if not self.test_run_log:
-        #     self.test_run_log = os.path.join(self.run_dir, f"{test_name}_test_run.log")
-        with open(self.test_run_log, "a") as f:
-            f.write(f"{cmd}\n")
+        Mirrors fun_reusing_cluster() in run_osd_utils.sh.  Note that -x means
+        "reuse", not "dry run"; the separate --dry_run flag still skips
+        everything.
+        """
+        return self.reuse_cluster
 
-        if self.dry_run:
-            logger.info(f"Test: {test_name}")
-            logger.info(f"Command: {cmd}")
-            return False  # continue
+    def cluster_is_up(self) -> bool:
+        """Return True when a cluster is reachable via `ceph status`."""
+        result = subprocess.run(["ceph", "status"], capture_output=True, text=True)
+        return result.returncode == 0
+
+    def live_osd_count(self) -> int:
+        """Number of OSDs the running cluster reports, 0 when unavailable."""
+        result = subprocess.run(["ceph", "osd", "ls"], capture_output=True, text=True)
+        if result.returncode != 0:
+            return 0
+        return len(result.stdout.split())
+
+    def cluster_create(self, cfg, test_name: str, cmd: str) -> bool:
+        """Bring up the cluster for one cell of the matrix, or validate a reused one.
+
+        Returns True when the cluster is usable and the cell should proceed.
+        """
+        if self.reusing_cluster():
+            self.log_color("== Reusing the running cluster (-x): skipping vstart.sh ==")
+            with open(self.test_run_log, "a") as f:
+                f.write(f"Skipped cluster creation: {cmd}\n")
+            if not self.cluster_is_up():
+                logger.error(
+                    f"{RED}== No running cluster found: start one first, or drop -x =={NC}"
+                )
+                return False
+            # The matrix dimensions belong to the test plan; we cannot impose
+            # them on a cluster we did not create.  Say so, because test_name
+            # still encodes them and would otherwise be misleading.
+            logger.info(
+                f"{GREEN}== NOTE: '{test_name}' encodes the planned topology; "
+                f"the reused cluster has {self.live_osd_count()} OSD(s) and is "
+                f"NOT reconfigured =={NC}"
+            )
+            return True
 
         # Execute vstart.sh command
         logger.info(f"Executing command: {cmd}")
@@ -694,25 +728,71 @@ class BalancedOSDRunner:
 
         logger.info(f"{time.strftime('%Y-%m-%d %H:%M:%S')} Sleeping for 20 secs...")
         time.sleep(20)
+        return True
 
-        # Run cephlogoff.sh
+    def cluster_tune(self, test_name: str) -> None:
+        """Cluster-wide settings that must hold for every run.
+
+        Applied whether the cluster was just created or is being reused, so
+        that a reused cluster is not left with autoscaling or scrubbing on.
+        """
         logger.info("Running cephlogoff.sh")
         subprocess.run(
             ["cephlogoff.sh"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
         )
-
+        for argv in (
+            ["ceph", "osd", "pool", "set", "noautoscale"],
+            ["ceph", "balancer", "off"],
+            ["ceph", "osd", "set", "nodeep-scrub"],
+            ["ceph", "osd", "set", "noscrub"],
+        ):
+            subprocess.run(
+                argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            )
         self.show_grid(test_name)
 
-        # Create pool, ensure RBD image(s) exist, and generate FIO job
-        # files if needed.  This is needed for both Classic and Crimson
-        # since the FIO execution is handled by the FioRunner in both
-        # cases, and we want to keep the same workloads across them.
+    def pool_setup(self, cfg, test_name: str) -> None:
+        """Create the pool the workload needs.
+
+        Needed for both Classic and Crimson since FIO execution is handled by
+        the FioRunner in both cases, and we want the same workloads across them.
+        """
         if cfg.pool_name == "rados":
             self.mk_pool(cfg.pool_name, cfg.pool_size, replica_size=1)
-            # self.mk_pool(f"{self.vol_prefix}_pool", 1024)
             # For RBD, might call cephmkrbd.sh to create the image(s) as well
 
-        # Start FIO: traverse the workloads
+    def rm_pool(self, pool_name: str) -> bool:
+        """Delete a pool, enabling pool deletion on the mons first."""
+        logger.info(f"Deleting pool: {pool_name}")
+        subprocess.run(
+            ["ceph", "config", "set", "mon", "mon_allow_pool_delete", "true"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        result = subprocess.run(
+            [
+                "ceph",
+                "osd",
+                "pool",
+                "delete",
+                pool_name,
+                pool_name,
+                "--yes-i-really-really-mean-it",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode != 0:
+            logger.error(
+                f"{RED}== Could not delete pool {pool_name}; "
+                f"the next run may reuse it =={NC}"
+            )
+            logger.error(f"Error output: {result.stderr}")
+            return False
+        return True
+
+    def fio_execute(self, cfg, test_name: str) -> None:
+        """Run the configured FIO workloads for one cell of the matrix."""
         for bench_name, bench_data in self.test_plan_data.benchmarks.items():
             logger.info(
                 f"{time.strftime('%Y-%m-%d %H:%M:%S')} Starting FIO for benchmark: {bench_name}..."
@@ -754,6 +834,25 @@ class BalancedOSDRunner:
                     )
                     self.wait_for_fio()
 
+    def cluster_teardown(self, cfg, test_name: str) -> None:
+        """Tear down after one cell of the matrix.
+
+        When reusing a cluster (-x) we must not stop it: drop the pool instead
+        so the next cell starts from a clean one.
+        """
+        if self.reusing_cluster():
+            pool_name = getattr(cfg, "pool_name", "")
+            if not pool_name:
+                self.log_color(
+                    "== Reusing cluster: no pool configured, nothing to drop =="
+                )
+                return
+            self.log_color(
+                f"== Reusing cluster: dropping pool {pool_name} instead of stopping =="
+            )
+            self.rm_pool(pool_name)
+            return
+
         # Stop cluster
         if isinstance(cfg, ClassicClusterConfiguration):
             subprocess.run(["/ceph/src/stop.sh"])
@@ -761,6 +860,32 @@ class BalancedOSDRunner:
             subprocess.run(["/ceph/src/stop.sh", "--crimson"])
 
         time.sleep(30)
+
+    def run_body(self, cfg, title, test_name, cmd) -> bool:
+        """
+        Run the test body for a given configuration and parameters.
+
+        Orchestrates the per-cell pipeline; each stage lives in its own method
+        so that it can be tested and reused independently:
+          cluster_create -> cluster_tune -> pool_setup -> fio_execute -> cluster_teardown
+        """
+        self.log_color(f"== Title: {title} Test name: {test_name} ==")
+
+        with open(self.test_run_log, "a") as f:
+            f.write(f"{cmd}\n")
+
+        if self.dry_run:
+            logger.info(f"Test: {test_name}")
+            logger.info(f"Command: {cmd}")
+            return False  # continue
+
+        if not self.cluster_create(cfg, test_name, cmd):
+            return False
+
+        self.cluster_tune(test_name)
+        self.pool_setup(cfg, test_name)
+        self.fio_execute(cfg, test_name)
+        self.cluster_teardown(cfg, test_name)
         return True
 
         # logger.info(f"{GREEN}== OSD type: {osd_type} =={NC}")
@@ -823,6 +948,8 @@ class BalancedOSDRunner:
 
         if args.dry_run:
             self.dry_run = True
+        if getattr(args, "reuse_cluster", False):
+            self.reuse_cluster = True
         if args.test_plan and os.path.exists(
             os.path.join(self.script_dir, args.test_plan)
         ):
@@ -942,6 +1069,20 @@ def main():
     )
     parser.add_argument(
         "--dry_run", action="store_true", help="Skip execution (dry run)"
+    )
+    parser.add_argument(
+        "-x",
+        "--reuse-cluster",
+        action="store_true",
+        default=False,
+        help=(
+            "Reuse the cluster that is already running instead of creating one "
+            "with vstart.sh. Only the pool is dropped and recreated between "
+            "tests, and the cluster is left running at the end. The osd/reactor "
+            "counts in the test plan are NOT applied to the reused cluster -- "
+            "they still appear in the test names, so prefer a plan whose "
+            "dimensions match the cluster."
+        ),
     )
 
     args = parser.parse_args()

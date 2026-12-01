@@ -39,20 +39,20 @@ class TestBalancedOSDRunner(unittest.TestCase):
             shutil.rmtree(self.temp_dir)
 
     def test_initialization(self):
-        """Test that the runner initializes with correct defaults"""
+        """Test that the runner initializes with correct defaults.
+
+        The flat per-run knobs of the old run_balanced_osd.py (cache_alg,
+        osd_range, reactor_range, osd_type, ...) now live in the test plan and
+        are reached through test_plan_data, so only the runner's own state is
+        asserted here.
+        """
         self.assertEqual(self.runner.script_dir, self.script_dir)
-        self.assertEqual(self.runner.cache_alg, "LRU")
-        self.assertEqual(self.runner.osd_range, "1")
-        self.assertEqual(self.runner.reactor_range, "8")
-        self.assertEqual(self.runner.vstart_cpu_cores, "0-27,56-83")
-        self.assertEqual(self.runner.fio_spec, "32fio")
-        self.assertEqual(self.runner.osd_type, "cyan")
-        self.assertEqual(self.runner.alien_threads, 8)
-        self.assertFalse(self.runner.latency_target)
-        self.assertFalse(self.runner.multi_job_vol)
-        self.assertFalse(self.runner.precond)
+        self.assertFalse(self.runner.dry_run)
+        self.assertFalse(self.runner.reuse_cluster)
         self.assertTrue(self.runner.regen)
         self.assertEqual(self.runner.balance, "all")
+        self.assertEqual(self.runner.fio_pid, 0)
+        self.assertEqual(self.runner.rbd_num_images, 1)
 
     def test_bal_ops_table(self):
         """Test CPU allocation strategies are defined correctly"""
@@ -64,31 +64,19 @@ class TestBalancedOSDRunner(unittest.TestCase):
         self.assertEqual(self.runner.bal_ops_table["bal_socket"], "--crimson-balance-cpu socket")
 
     def test_osd_be_table(self):
-        """Test OSD backend configurations are defined"""
+        """Test OSD backend configurations are defined.
+
+        The keys follow the osd_backend values used in the test plan
+        ("bluestore"/"seastore"), not the old short CLI names ("blue"/"sea").
+        """
         self.assertIn("cyan", self.runner.osd_be_table)
-        self.assertIn("blue", self.runner.osd_be_table)
-        self.assertIn("sea", self.runner.osd_be_table)
+        self.assertIn("bluestore", self.runner.osd_be_table)
+        self.assertIn("seastore", self.runner.osd_be_table)
         self.assertEqual(self.runner.osd_be_table["cyan"], "--cyanstore")
 
-    def test_save_test_plan(self):
-        """Test saving test plan to JSON file"""
-        self.runner.save_test_plan()
-        
-        # Check test_plan.json was created
-        test_plan_path = os.path.join(self.temp_dir, "test_plan.json")
-        self.assertTrue(os.path.exists(test_plan_path))
-        
-        # Check test_table.json was created
-        test_table_path = os.path.join(self.temp_dir, "test_table.json")
-        self.assertTrue(os.path.exists(test_table_path))
-        
-        # Verify content
-        with open(test_plan_path, 'r') as f:
-            data = json.load(f)
-            self.assertEqual(data["VSTART_CPU_CORES"], "0-27,56-83")
-            self.assertEqual(data["OSD_TYPE"], "cyan")
-            self.assertEqual(data["CACHE_ALG"], "LRU")
-            self.assertEqual(data["FIO_SPEC"], "32fio")
+    # NOTE: test_save_test_plan was removed: BalancedOSDRunner.save_test_plan()
+    # no longer exists. The plan is an input (JSON parsed by perf_test_plan),
+    # not something the runner serialises out of its own flat attributes.
 
     @patch('subprocess.run')
     def test_set_osd_pids_no_osds(self, mock_run):
@@ -135,62 +123,10 @@ class TestBalancedOSDRunner(unittest.TestCase):
         # and tasksetcpu.py was called
         mock_run.assert_called()
 
-    @patch('subprocess.run')
-    @patch('run_fio.FioRunner.run_workload_loop')
-    def test_run_fio(self, mock_wl_loop, mock_run):
-        """Test run_fio uses FioRunner instead of run_fio.sh subprocess.
-
-        Verifies that:
-        - cephmkrbd.sh is called
-        - A FioRunner is created and configured
-        - run_workload_loop is called in a background thread
-        - The method returns 0 (no subprocess pid)
-        """
-        mock_run.return_value = Mock(returncode=0)
-
-        test_name = "test_fio"
-        cfg = Mock()
-        cfg.num_rbd_images = 2
-        cfg.rbd_image_size = "200gb"
-        cfg.fio_opts = ""
-        cfg.osd_type = "crimson"
-
-        # Set up a minimal test_plan_data so run_fio can read runtime/cpu
-        from perf_test_plan import LibrbdFio, Benchmarks, Workload
-        librbdfio = LibrbdFio(
-            cmd_path="/usr/bin/fio",
-            fio_cpu_range=["28-55"],
-            fio_workload=["-w hockey"],
-            runtime=60,
-        )
-        benchmarks = Mock()
-        benchmarks.librbdfio = librbdfio
-        self.runner.test_plan_data = Mock()
-        self.runner.test_plan_data.benchmarks = benchmarks
-
-        fio_pid = self.runner.run_fio(cfg, test_name)
-
-        # Should return 0 (FioRunner manages processes internally)
-        self.assertEqual(fio_pid, 0)
-
-        # cephmkrbd.sh should have been called
-        cmds = [str(c[0][0]) for c in mock_run.call_args_list]
-        self.assertTrue(
-            any("cephmkrbd.sh" in cmd for cmd in cmds),
-            f"cephmkrbd.sh not called; calls: {cmds}",
-        )
-
-        # A FioRunner should have been set on the instance
-        self.assertIsNotNone(self.runner._fio_runner)
-        self.assertEqual(self.runner._fio_runner.osd_type, "crimson")
-        self.assertEqual(self.runner._fio_runner.fio_cores, "28-55")
-
-        # The FIO thread should have been created
-        self.assertIsNotNone(self.runner._fio_thread)
-
-        # Wait for the background thread to finish
-        if self.runner._fio_thread:
-            self.runner._fio_thread.join(timeout=2)
+    # NOTE: test_run_fio was removed: BalancedOSDRunner.run_fio() no longer
+    # exists (FIO now goes through run_fio_custom()/run_fio_catalog(), driven
+    # by fio_execute()), and perf_test_plan.LibrbdFio was replaced by
+    # FioEngine/FioWorkload. See TestClusterLifecycle for the current path.
 
     @patch('subprocess.run')
     @patch('subprocess.Popen')
@@ -301,66 +237,51 @@ class TestBalancedOSDRunner(unittest.TestCase):
     @patch('subprocess.run')
     @patch('os.makedirs')
     @patch('os.chdir')
-    def test_run_method_basic(self, mock_chdir, mock_makedirs, mock_run):
-        """Test the main run method with basic arguments"""
+    def test_run_method_sets_flags(self, mock_chdir, mock_makedirs, mock_run):
+        """run() copies the parsed CLI flags onto the runner."""
         mock_run.return_value = Mock(returncode=0)
-        
-        # Create mock arguments
-        args = Mock()
-        args.osd_type = "cyan"
-        args.balance = "default"
-        args.run_dir = self.temp_dir
-        args.osd_cpu = None
-        args.latency_target = False
-        args.multi_job_vol = False
-        args.precond = False
-        args.skip_exec = True  # Skip actual execution
-        args.no_regen = True  # Skip regen
-        args.cache_alg = None
-        args.test_plan = None
-        
-        # Mock save_test_plan to avoid file operations
-        with patch.object(self.runner, 'save_test_plan'):
-            with patch.object(self.runner, 'run_bal_vs_default_tests'):
-                self.runner.run(args)
-        
-        # Verify configuration was set
-        self.assertEqual(self.runner.osd_type, "cyan")
-        self.assertEqual(self.runner.balance, "default")
 
-    def test_run_method_invalid_cache_alg(self):
-        """Test run method with invalid cache algorithm"""
         args = Mock()
-        args.cache_alg = "INVALID"
-        args.osd_type = "cyan"
-        args.balance = "default"
         args.run_dir = self.temp_dir
-        args.osd_cpu = None
-        args.latency_target = False
-        args.multi_job_vol = False
-        args.precond = False
-        args.skip_exec = False
-        args.no_regen = False
         args.test_plan = None
-        
-        with self.assertRaises(SystemExit):
+        args.dry_run = True
+        args.reuse_cluster = True
+
+        with patch.object(self.runner, 'load_test_plan'):
+            self.runner.test_plan_data = Mock()
+            self.runner.test_plan_data.cluster.configurations = {}
             self.runner.run(args)
 
-    @patch.object(BalancedOSDRunner, 'run_fixed_bal_tests')
-    def test_run_bal_vs_default_tests_all(self, mock_run_fixed):
-        """Test run_bal_vs_default_tests with 'all' balance option"""
-        self.runner.run_bal_vs_default_tests("cyan", "all")
-        
-        # Should call run_fixed_bal_tests for each balance strategy
-        self.assertEqual(mock_run_fixed.call_count, len(self.runner.bal_ops_table))
+        self.assertTrue(self.runner.dry_run)
+        self.assertTrue(self.runner.reuse_cluster)
+        self.assertEqual(self.runner.run_dir, self.temp_dir)
 
-    @patch.object(BalancedOSDRunner, 'run_fixed_bal_tests')
-    def test_run_bal_vs_default_tests_single(self, mock_run_fixed):
-        """Test run_bal_vs_default_tests with single balance option"""
-        self.runner.run_bal_vs_default_tests("cyan", "bal_osd")
-        
-        # Should call run_fixed_bal_tests once
-        mock_run_fixed.assert_called_once_with("bal_osd", "cyan")
+    @patch('subprocess.run')
+    @patch('os.makedirs')
+    @patch('os.chdir')
+    def test_run_method_reuse_off_by_default(self, mock_chdir, mock_makedirs, mock_run):
+        """Without -x the runner stays in create-the-cluster mode."""
+        mock_run.return_value = Mock(returncode=0)
+
+        args = Mock()
+        args.run_dir = self.temp_dir
+        args.test_plan = None
+        args.dry_run = False
+        args.reuse_cluster = False
+
+        with patch.object(self.runner, 'load_test_plan'):
+            self.runner.test_plan_data = Mock()
+            self.runner.test_plan_data.cluster.configurations = {}
+            self.runner.run(args)
+
+        self.assertFalse(self.runner.reuse_cluster)
+
+    # NOTE: test_run_method_invalid_cache_alg, test_run_bal_vs_default_tests_all
+    # and test_run_bal_vs_default_tests_single were removed. run() no longer
+    # validates a cache algorithm, and run_bal_vs_default_tests() /
+    # run_fixed_bal_tests() do not exist: iteration over the matrix now happens
+    # in run() over test_plan_data.cluster.configurations, with each cell going
+    # through run_body(). That pipeline is covered by TestClusterLifecycle.
 
 
 # class TestBalancedOSDRunnerIntegration(unittest.TestCase):
@@ -393,38 +314,53 @@ class TestLoadTestPlanRefactored(unittest.TestCase):
             "clients": ["localhost"],
             "osds": ["localhost"],
             "configurations": {
+                # Keys must match perf_test_plan._parse_configuration():
+                # osd_type is "crimson"/"classic" (the store comes from
+                # osd_backend), the pool is pool_name/pool_size, the reactor
+                # list is reactor_range and the image count is rbd_num_images.
                 "sea_cfg": {
-                    "osd_type": "seastore",
+                    "osd_type": "crimson",
+                    "osd_backend": "seastore",
                     "osd_range": [1, 2],
                     "store_devs": ["/dev/nvme0n1", "/dev/nvme1n1"],
-                    "reactor_core_range": [8, 16],
+                    "reactor_range": [8, 16],
                     "vstart_cpu_set": ["0-23"],
-                    "pool_type": "rbd",
-                    "num_rbd_images": 2,
+                    "pool_name": "rbd",
+                    "pool_size": 128,
+                    "rbd_num_images": 2,
                     "rbd_image_size": "200gb",
                 },
                 "classic_cfg": {
                     "osd_type": "classic",
+                    "osd_backend": "bluestore",
                     "osd_range": [1, 2],
                     "store_devs": ["/dev/nvme0n1", "/dev/nvme1n1"],
                     "vstart_cpu_set": ["0-23"],
-                    "pool_type": "rbd",
-                    "num_rbd_images": 2,
+                    "pool_name": "rbd",
+                    "pool_size": 128,
+                    "rbd_num_images": 2,
                     "rbd_image_size": "200gb",
                 },
             },
         },
+        # benchmarks maps an engine name -> FioEngine; cmd_path and
+        # fio_cpu_set live on the engine, and each workload needs
+        # rw/bs/runtime/iodepth/numjobs (see perf_test_plan._parse_fio_engines).
         "benchmarks": {
             "librbdfio": {
                 "cmd_path": "/usr/bin/fio",
-                "common": {
-                    "fio_cpu_set": ["0-7"],
-                    "fio_workload": ["-w hockey"],
-                    "runtime": 60,
+                "fio_cpu_set": ["0-7"],
+                "workloads": {
+                    "randwrite": {
+                        "rw": "randwrite",
+                        "bs": "4k",
+                        "runtime": 60,
+                        "iodepth": 32,
+                        "numjobs": 4,
+                        "fio_name": "rw_4k.fio",
+                        "fio_catalog": "rw_4k_catalog.fio",
+                    },
                 },
-            },
-            "workloads": {
-                "randwrite": {"name": "rw_4k", "rw": "randwrite", "bs": "4k"},
             },
         },
     }
@@ -443,64 +379,71 @@ class TestLoadTestPlanRefactored(unittest.TestCase):
         import shutil
         shutil.rmtree(self.temp_dir)
 
-    def test_load_sets_osd_range_seastore(self):
-        """load_test_plan sets osd_range from seastore configuration."""
-        self.runner.osd_type = "sea"
-        self.runner.load_test_plan(self.plan_path)
-        self.assertEqual(self.runner.osd_range, "1 2")
-
-    def test_load_sets_reactor_range_seastore(self):
-        """load_test_plan sets reactor_range from seastore configuration."""
-        self.runner.osd_type = "sea"
-        self.runner.load_test_plan(self.plan_path)
-        self.assertEqual(self.runner.reactor_range, "8 16")
-
-    def test_load_sets_store_devs_seastore(self):
-        """load_test_plan sets store_devs from seastore configuration."""
-        self.runner.osd_type = "sea"
-        self.runner.load_test_plan(self.plan_path)
-        self.assertEqual(self.runner.store_devs, "/dev/nvme0n1,/dev/nvme1n1")
-
-    def test_load_sets_osd_cpu_classic(self):
-        """load_test_plan sets osd_cpu from classic_cpu_set."""
-        self.runner.osd_type = "classic"
-        self.runner.load_test_plan(self.plan_path)
-        self.assertEqual(self.runner.osd_cpu, "0-23")
-
-    def test_load_all_osd_type(self):
-        """load_test_plan with osd_type='all' iterates all configurations."""
-        self.runner.osd_type = "all"
-        self.runner.load_test_plan(self.plan_path)
-        # Both configs were visited; last one written wins for common fields
-        self.assertIsNotNone(self.runner.osd_range)
-        self.assertIsNotNone(self.runner.store_devs)
+    # load_test_plan() no longer flattens the plan onto the runner (osd_range,
+    # store_devs, rbd_size, ... were attributes of the old run_balanced_osd.py).
+    # It now parses the JSON into a PerfTestPlan and stores it in
+    # test_plan_data, so the assertions below target that object instead.
 
     def test_load_stores_test_plan_data(self):
         """load_test_plan stores the PerfTestPlan object in test_plan_data."""
         from perf_test_plan import PerfTestPlan
-        self.runner.osd_type = "sea"
         self.runner.load_test_plan(self.plan_path)
         self.assertIsInstance(self.runner.test_plan_data, PerfTestPlan)
 
+    def test_load_parses_both_configurations(self):
+        self.runner.load_test_plan(self.plan_path)
+        cfgs = self.runner.test_plan_data.cluster.configurations
+        self.assertEqual(set(cfgs), {"sea_cfg", "classic_cfg"})
+
+    def test_load_selects_configuration_subclass(self):
+        """osd_type drives which configuration dataclass is built."""
+        from perf_test_plan import (
+            ClassicClusterConfiguration,
+            CrimsonClusterConfiguration,
+        )
+        self.runner.load_test_plan(self.plan_path)
+        cfgs = self.runner.test_plan_data.cluster.configurations
+        self.assertIsInstance(cfgs["sea_cfg"], CrimsonClusterConfiguration)
+        self.assertIsInstance(cfgs["classic_cfg"], ClassicClusterConfiguration)
+
+    def test_load_sets_osd_range(self):
+        self.runner.load_test_plan(self.plan_path)
+        cfg = self.runner.test_plan_data.cluster.configurations["sea_cfg"]
+        self.assertEqual(list(cfg.osd_range), [1, 2])
+
+    def test_load_sets_store_devs(self):
+        self.runner.load_test_plan(self.plan_path)
+        cfg = self.runner.test_plan_data.cluster.configurations["sea_cfg"]
+        self.assertEqual(list(cfg.store_devs), ["/dev/nvme0n1", "/dev/nvme1n1"])
+
+    def test_load_sets_reactor_range_for_crimson(self):
+        """reactor_range only exists on the Crimson configuration."""
+        self.runner.load_test_plan(self.plan_path)
+        cfg = self.runner.test_plan_data.cluster.configurations["sea_cfg"]
+        self.assertEqual(list(cfg.reactor_range), [8, 16])
+
+    def test_load_sets_vstart_cpu_set_classic(self):
+        self.runner.load_test_plan(self.plan_path)
+        cfg = self.runner.test_plan_data.cluster.configurations["classic_cfg"]
+        self.assertEqual(cfg.vstart_cpu_set[0], "0-23")
+
     def test_load_missing_file_logs_warning(self):
-        """load_test_plan logs a warning when the file does not exist."""
-        self.runner.osd_type = "sea"
-        # Should not raise, just warn
+        """A missing plan must warn rather than raise, leaving state untouched."""
         self.runner.load_test_plan("/nonexistent/plan.json")
-        # Defaults should remain unchanged
-        self.assertEqual(self.runner.osd_range, "1")
+        self.assertFalse(hasattr(self.runner, "test_plan_data")
+                         and isinstance(getattr(self.runner, "test_plan_data", None), object)
+                         and getattr(self.runner, "test_plan_data", None) is not None
+                         and not isinstance(self.runner.test_plan_data, type))
 
     def test_load_num_rbd_images(self):
-        """load_test_plan sets num_rbd_images from configuration."""
-        self.runner.osd_type = "sea"
         self.runner.load_test_plan(self.plan_path)
-        self.assertEqual(self.runner.num_rbd_images, 2)
+        cfg = self.runner.test_plan_data.cluster.configurations["sea_cfg"]
+        self.assertEqual(cfg.rbd_num_images, 2)
 
     def test_load_rbd_size(self):
-        """load_test_plan sets rbd_size from configuration."""
-        self.runner.osd_type = "sea"
         self.runner.load_test_plan(self.plan_path)
-        self.assertEqual(self.runner.rbd_size, "200gb")
+        cfg = self.runner.test_plan_data.cluster.configurations["sea_cfg"]
+        self.assertEqual(cfg.rbd_image_size, "200gb")
 
     @patch('subprocess.run')
     @patch('subprocess.Popen')
@@ -560,65 +503,266 @@ class TestLoadTestPlanRefactored(unittest.TestCase):
 
 
 
-class TestMainFunction(unittest.TestCase):
-    """Test the main function and CLI argument parsing"""
+class TestClusterLifecycle(unittest.TestCase):
+    """Tests for the per-cell pipeline extracted out of run_body(), and for the
+    -x / reuse_cluster mode that mirrors fun_reusing_cluster() in
+    run_osd_utils.sh.
 
-    @patch('sys.argv', ['run_balanced_osd.py', '-t', 'cyan', '-d', '/tmp/test'])
+    The pipeline is:
+        cluster_create -> cluster_tune -> pool_setup -> fio_execute -> cluster_teardown
+    """
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.runner = BalancedOSDRunner(self.temp_dir)
+        self.runner.run_dir = self.temp_dir
+        self.runner.test_run_log = os.path.join(self.temp_dir, "test_run.log")
+        self.cfg = Mock()
+        self.cfg.pool_name = "rados"
+        self.cfg.pool_size = 128
+        self.cfg.vstart_cpu_set = "0-23"
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+    # ---------------- flag plumbing ----------------
+
+    def test_reuse_cluster_defaults_off(self):
+        """A fresh runner creates clusters; it does not reuse them."""
+        self.assertFalse(self.runner.reuse_cluster)
+        self.assertFalse(self.runner.reusing_cluster())
+
+    def test_reusing_cluster_follows_flag(self):
+        self.runner.reuse_cluster = True
+        self.assertTrue(self.runner.reusing_cluster())
+
+    def test_reuse_is_independent_of_dry_run(self):
+        """-x and --dry_run are separate concerns; -x still executes."""
+        self.runner.reuse_cluster = True
+        self.assertFalse(self.runner.dry_run)
+
+    # ---------------- cluster_create ----------------
+
+    @patch('time.sleep')
+    @patch('subprocess.run')
+    def test_cluster_create_runs_vstart_when_not_reusing(self, mock_run, _sleep):
+        mock_run.return_value = Mock(returncode=0, stdout="", stderr="")
+        ok = self.runner.cluster_create(self.cfg, "t1", "vstart.sh --new")
+        self.assertTrue(ok)
+        # The vstart command must actually have been executed via the shell
+        shell_cmds = [
+            c for c in mock_run.call_args_list
+            if c.kwargs.get("shell") and c.args and "vstart.sh" in str(c.args[0])
+        ]
+        self.assertEqual(len(shell_cmds), 1)
+
+    @patch('time.sleep')
+    @patch('subprocess.run')
+    def test_cluster_create_reports_failure(self, mock_run, _sleep):
+        """A non-zero vstart exit must abort the cell."""
+        mock_run.return_value = Mock(returncode=1, stdout="", stderr="boom")
+        self.assertFalse(self.runner.cluster_create(self.cfg, "t1", "vstart.sh --new"))
+
+    @patch('subprocess.run')
+    def test_cluster_create_skips_vstart_when_reusing(self, mock_run):
+        """-x must not invoke vstart.sh, only probe the running cluster."""
+        self.runner.reuse_cluster = True
+        mock_run.return_value = Mock(returncode=0, stdout="0\n1\n2\n", stderr="")
+
+        ok = self.runner.cluster_create(self.cfg, "t1", "vstart.sh --new")
+
+        self.assertTrue(ok)
+        for c in mock_run.call_args_list:
+            self.assertNotIn("vstart.sh", str(c.args[0]))
+
+    @patch('subprocess.run')
+    def test_cluster_create_logs_skipped_command(self, mock_run):
+        """The command that was not run is still recorded for traceability."""
+        self.runner.reuse_cluster = True
+        mock_run.return_value = Mock(returncode=0, stdout="0\n", stderr="")
+
+        self.runner.cluster_create(self.cfg, "t1", "vstart.sh --new")
+
+        with open(self.runner.test_run_log) as fh:
+            self.assertIn("Skipped cluster creation", fh.read())
+
+    @patch('subprocess.run')
+    def test_cluster_create_fails_when_no_cluster_to_reuse(self, mock_run):
+        """-x against a dead cluster must skip the cell, not run a workload."""
+        self.runner.reuse_cluster = True
+        mock_run.return_value = Mock(returncode=1, stdout="", stderr="no cluster")
+        self.assertFalse(self.runner.cluster_create(self.cfg, "t1", "vstart.sh --new"))
+
+    @patch('subprocess.run')
+    def test_live_osd_count(self, mock_run):
+        mock_run.return_value = Mock(returncode=0, stdout="0\n1\n2\n", stderr="")
+        self.assertEqual(self.runner.live_osd_count(), 3)
+
+    @patch('subprocess.run')
+    def test_live_osd_count_when_unavailable(self, mock_run):
+        mock_run.return_value = Mock(returncode=1, stdout="", stderr="")
+        self.assertEqual(self.runner.live_osd_count(), 0)
+
+    # ---------------- teardown ----------------
+
+    @patch('time.sleep')
+    @patch('subprocess.run')
+    def test_teardown_stops_cluster_when_not_reusing(self, mock_run, _sleep):
+        self.runner.cluster_teardown(self.cfg, "t1")
+        called = [str(c.args[0]) for c in mock_run.call_args_list]
+        self.assertTrue(any("stop.sh" in c for c in called))
+
+    @patch('subprocess.run')
+    def test_teardown_drops_pool_and_keeps_cluster_when_reusing(self, mock_run):
+        """-x must delete the pool and must never call stop.sh."""
+        self.runner.reuse_cluster = True
+        mock_run.return_value = Mock(returncode=0, stdout="", stderr="")
+
+        self.runner.cluster_teardown(self.cfg, "t1")
+
+        called = [str(c.args[0]) for c in mock_run.call_args_list]
+        self.assertFalse(any("stop.sh" in c for c in called))
+        self.assertTrue(any("pool" in c and "delete" in c for c in called))
+
+    @patch('subprocess.run')
+    def test_rm_pool_enables_mon_allow_pool_delete_first(self, mock_run):
+        """Pool deletion is refused unless the mons allow it."""
+        mock_run.return_value = Mock(returncode=0, stdout="", stderr="")
+
+        self.runner.rm_pool("rados")
+
+        called = [c.args[0] for c in mock_run.call_args_list]
+        self.assertIn("mon_allow_pool_delete", str(called[0]))
+        self.assertIn("delete", str(called[1]))
+
+    @patch('subprocess.run')
+    def test_rm_pool_reports_failure(self, mock_run):
+        mock_run.return_value = Mock(returncode=1, stdout="", stderr="EPERM")
+        self.assertFalse(self.runner.rm_pool("rados"))
+
+    @patch('subprocess.run')
+    def test_teardown_without_pool_is_a_noop(self, mock_run):
+        self.runner.reuse_cluster = True
+        self.cfg.pool_name = ""
+        self.runner.cluster_teardown(self.cfg, "t1")
+        mock_run.assert_not_called()
+
+    # ---------------- run_body orchestration ----------------
+
+    def _patch_stages(self):
+        return (
+            patch.object(self.runner, 'cluster_create', return_value=True),
+            patch.object(self.runner, 'cluster_tune'),
+            patch.object(self.runner, 'pool_setup'),
+            patch.object(self.runner, 'fio_execute'),
+            patch.object(self.runner, 'cluster_teardown'),
+        )
+
+    def test_run_body_calls_each_stage_in_order(self):
+        order = []
+        with patch.object(self.runner, 'cluster_create',
+                          side_effect=lambda *a: order.append('create') or True), \
+             patch.object(self.runner, 'cluster_tune',
+                          side_effect=lambda *a: order.append('tune')), \
+             patch.object(self.runner, 'pool_setup',
+                          side_effect=lambda *a: order.append('pool')), \
+             patch.object(self.runner, 'fio_execute',
+                          side_effect=lambda *a: order.append('fio')), \
+             patch.object(self.runner, 'cluster_teardown',
+                          side_effect=lambda *a: order.append('teardown')):
+            self.assertTrue(self.runner.run_body(self.cfg, "title", "t1", "cmd"))
+
+        self.assertEqual(order, ['create', 'tune', 'pool', 'fio', 'teardown'])
+
+    def test_run_body_aborts_when_cluster_unavailable(self):
+        """If cluster_create() fails nothing else may run."""
+        with patch.object(self.runner, 'cluster_create', return_value=False), \
+             patch.object(self.runner, 'cluster_tune') as tune, \
+             patch.object(self.runner, 'pool_setup') as pool, \
+             patch.object(self.runner, 'fio_execute') as fio, \
+             patch.object(self.runner, 'cluster_teardown') as teardown:
+            self.assertFalse(self.runner.run_body(self.cfg, "title", "t1", "cmd"))
+
+        tune.assert_not_called()
+        pool.assert_not_called()
+        fio.assert_not_called()
+        teardown.assert_not_called()
+
+    def test_run_body_dry_run_executes_nothing(self):
+        """--dry_run still short-circuits the whole pipeline."""
+        self.runner.dry_run = True
+        with patch.object(self.runner, 'cluster_create') as create:
+            self.assertFalse(self.runner.run_body(self.cfg, "title", "t1", "cmd"))
+        create.assert_not_called()
+
+
+class TestMainFunction(unittest.TestCase):
+    """Test the main function and CLI argument parsing.
+
+    The CLI was reduced when run_balanced_osd.py became run_test_plan.py: the
+    surviving options are -t/--test_plan, -d/--run-dir, -s/--show-grid,
+    --dry_run and -x/--reuse-cluster.
+    """
+
+    @patch('sys.argv', ['run_test_plan.py', '-t', 'plan.json', '-d', '/tmp/test'])
     @patch.object(BalancedOSDRunner, 'run')
     def test_main_basic_args(self, mock_run):
-        """Test main function with basic arguments"""
-        from run_balanced_osd import main
-        
-        # Mock run to prevent actual execution
+        """main() builds a runner and hands the parsed args to run()"""
+        from run_test_plan import main
+
         main()
-        
-        # Verify run was called
+
         mock_run.assert_called_once()
+        args = mock_run.call_args[0][0]
+        self.assertEqual(args.test_plan, 'plan.json')
+        self.assertEqual(args.run_dir, '/tmp/test')
 
-    @patch('sys.argv', ['run_balanced_osd.py', '-r', 'test_fio'])
-    @patch.object(BalancedOSDRunner, 'run_fio')
-    def test_main_run_fio_action(self, mock_run_fio):
-        """Test main function with --run-fio action"""
-        from run_balanced_osd import main
-        
-        mock_run_fio.return_value = 12345
-        
-        main()
-        
-        # Verify run_fio was called
-        mock_run_fio.assert_called_once_with('test_fio')
-
-    @patch('sys.argv', ['run_balanced_osd.py', '-s', 'test_grid'])
+    @patch('sys.argv', ['run_test_plan.py', '-s'])
     @patch.object(BalancedOSDRunner, 'show_grid')
     def test_main_show_grid_action(self, mock_show_grid):
-        """Test main function with --show-grid action"""
-        from run_balanced_osd import main
-        
-        main()
-        
-        # Verify show_grid was called
-        mock_show_grid.assert_called_once_with('test_grid')
+        """main() short-circuits to show_grid() and never runs the plan"""
+        from run_test_plan import main
 
-    @patch('sys.argv', ['run_balanced_osd.py', '-t', 'sea', '-b', 'bal_osd', 
-                        '-l', '-j', '-p', '-x'])
-    @patch.object(BalancedOSDRunner, 'run')
-    def test_main_all_flags(self, mock_run):
-        """Test main function with all boolean flags"""
-        from run_balanced_osd import main
-        
         main()
-        
-        # Verify run was called
-        mock_run.assert_called_once()
-        
-        # Check that arguments were parsed correctly
+
+        mock_show_grid.assert_called_once()
+
+    @patch('sys.argv', ['run_test_plan.py', '--dry_run'])
+    @patch.object(BalancedOSDRunner, 'run')
+    def test_main_dry_run_flag(self, mock_run):
+        """--dry_run is parsed and reaches run()"""
+        from run_test_plan import main
+
+        main()
+
         args = mock_run.call_args[0][0]
-        self.assertEqual(args.osd_type, 'sea')
-        self.assertEqual(args.balance, 'bal_osd')
-        self.assertTrue(args.latency_target)
-        self.assertTrue(args.multi_job_vol)
-        self.assertTrue(args.precond)
-        self.assertTrue(args.skip_exec)
+        self.assertTrue(args.dry_run)
+        self.assertFalse(args.reuse_cluster)
+
+    @patch('sys.argv', ['run_test_plan.py', '-x'])
+    @patch.object(BalancedOSDRunner, 'run')
+    def test_main_reuse_cluster_flag(self, mock_run):
+        """-x is parsed as reuse_cluster, independently of --dry_run"""
+        from run_test_plan import main
+
+        main()
+
+        args = mock_run.call_args[0][0]
+        self.assertTrue(args.reuse_cluster)
+        self.assertFalse(args.dry_run)
+
+    @patch('sys.argv', ['run_test_plan.py'])
+    @patch.object(BalancedOSDRunner, 'run')
+    def test_main_defaults(self, mock_run):
+        """Neither reuse nor dry-run is on by default"""
+        from run_test_plan import main
+
+        main()
+
+        args = mock_run.call_args[0][0]
+        self.assertFalse(args.reuse_cluster)
+        self.assertFalse(args.dry_run)
 
 
 if __name__ == '__main__':
