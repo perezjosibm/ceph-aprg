@@ -291,10 +291,17 @@ services:
       # Pre-provision Prometheus as the default data source
       GF_PATHS_PROVISIONING: /etc/grafana/provisioning
     volumes:
-      - type: bind
-        source: ./prometheus/grafana-provisioning
-        target: /etc/grafana/provisioning
-        read_only: true
+      # The ",z" is required on an SELinux-enforcing host. Without it this
+      # directory keeps its user_home_t label, the container is denied read
+      # access, and Grafana silently starts with NO provisioning at all:
+      #   podman exec grafana head -1 /etc/grafana/provisioning/datasources/prometheus.yml
+      #   -> Permission denied
+      # The visible symptom is an empty dashboard, because the data source
+      # below never gets created and the dashboard falls back to whatever
+      # stale default data source exists. ",z" makes podman relabel the path
+      # to container_file_t (shared). Compare prometheus.yml, which already
+      # carried a container_file_t label and therefore worked.
+      - ./prometheus/grafana-provisioning:/etc/grafana/provisioning:ro,z
       - grafana-data:/var/lib/grafana
     secrets:
       - grafana_admin_password

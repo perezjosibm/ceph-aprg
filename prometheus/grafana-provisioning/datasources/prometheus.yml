@@ -4,10 +4,30 @@
 # Auto-provisions the Prometheus data source in Grafana so no manual
 # configuration step is needed after `docker compose up`.
 # =============================================================================
+#
+# The uid is pinned to "prometheus", matching the convention in
+# monitoring/crimson/vstart-monitoring.sh. Without a pinned uid Grafana
+# generates a random one, and a stale hand-created data source can win the
+# "default" flag -- which is exactly how the Crimson OSD dashboard ended up
+# blank: it binds its panels to a ${DS} datasource variable, that variable had
+# no saved value, so Grafana fell back to the default data source, which was a
+# leftover entry pointing at http://localhost:9090. Inside the Grafana
+# container localhost is Grafana itself, so every query failed.
+#
+# deleteDatasources runs before the provisioning below, so it clears that
+# leftover on every start.
+# =============================================================================
 apiVersion: 1
+
+deleteDatasources:
+  - name: Prometheus
+    orgId: 1
+  - name: Prometheus-1
+    orgId: 1
 
 datasources:
   - name: Prometheus
+    uid: prometheus
     type: prometheus
     access: proxy
     url: http://prometheus:9090
