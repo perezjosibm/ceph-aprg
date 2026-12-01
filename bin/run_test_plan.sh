@@ -9,6 +9,13 @@
 # !  Runs all the balanced vs default CPU core/reactor
 # !    distribution tests for the given OSD backend type, 'all' for the three of them.
 # ! -b : Run a single balanced CPU core/reactor distribution tests for all the OSD backend types
+# ! -x : Reuse the cluster that is already running instead of creating one with
+# !      vstart.sh. Only the pool is dropped and recreated between tests, and
+# !      the cluster is left running at the end. The osd/reactor counts in the
+# !      test plan are NOT applied to the reused cluster -- they still appear in
+# !      the test names, so prefer a plan whose dimensions match the cluster.
+# !      (This option previously meant "dry run"; it no longer echoes commands
+# !      without executing them.)
 
 # Test plan experiment to compare the effect of balanced vs unbalanced CPU core distribution for the Seastar
 # reactor threads -- using a pure reactor env cyanstore -- extended for Bluestore as well
@@ -67,6 +74,7 @@ while getopts 'ab:c:d:e:g:t:s:r:jlpxy:z:q' option; do
     g) REGEN=true
         ;;
         # Seastore options -- we might include these as part of the test plan instead?
+        # ALAS: these have changed! Need to finds out the actual name from vstart.sh
     y) SEA_DEV_TYPE=$OPTARG
        if [ "$SEA_DEV_TYPE" != "RANDOM_BLOCK_SSD" ] && [ "$SEA_DEV_TYPE" != "SSD" ]; then
          echo -e "${RED}== Invalid seastore backend: ${SEA_DEV_TYPE} ==${NC}"
@@ -79,7 +87,9 @@ while getopts 'ab:c:d:e:g:t:s:r:jlpxy:z:q' option; do
          exit 1
        fi
        ;;
-   x) SKIP_EXEC=true
+       # Reuse a cluster that is already running: skip vstart.sh and only
+       # recreate the pool between tests.
+    x) REUSE_CLUSTER=true
        ;;
     q) STOP_AT_FIO=true
         ;;

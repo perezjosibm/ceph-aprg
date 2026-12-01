@@ -45,7 +45,12 @@ PRECOND=false
 WATCHDOG=false
 TEST_PLAN_DIR=${SCRIPT_DIR}/test_plans/
 TEST_PLAN=${TEST_PLAN_DIR}/tp_cmp_classic_seastore.sh # default test plan if none provided
-SKIP_EXEC=false 
+# Reuse a cluster that is already running instead of creating one with
+# vstart.sh (-x). Between cells of the test matrix only the pool is recreated.
+REUSE_CLUSTER=false
+# Deprecated alias for REUSE_CLUSTER, still set by run_balanced_osd.sh -x.
+# It no longer means "dry run"; see fun_reusing_cluster().
+SKIP_EXEC=false
 REGEN=false # do not regenerate the .fio jobs by default
 fio_pid=0 
 pid_watchdog=0 
@@ -392,6 +397,229 @@ function fun_mkrbd_custom() {
     ceph config set client rbd_io_scheduler none 
 }
 
+#############################################################################################
+# Cluster lifecycle helpers used by fun_run_fixed_bal_tests().
+#
+# NOTE on -x: it used to mean "dry run" (echo the commands, execute nothing).
+# It now means "reuse the cluster that is already running": vstart.sh is
+# skipped and only the pool is recreated between cells of the test matrix.
+#############################################################################################
+
+# True when the caller asked to reuse an already-running cluster (-x).
+# SKIP_EXEC is honoured as a deprecated alias so that run_balanced_osd.sh -x
+# keeps working; both now mean "reuse", not "dry run".
+fun_reusing_cluster() {
+    [[ "${REUSE_CLUSTER}" == true || "${SKIP_EXEC}" == true ]]
+}
+
+#########################################
+# Compose the vstart.sh command line, test name and title for one cell of the
+# test matrix. Sets the globals VSTART_CMD, TEST_NAME and TEST_TITLE, since
+# bash cannot return several values.
+# Args: OSD_TYPE NUM_OSD NUM_REACTORS BAL_KEY
+fun_build_cluster_cmd() {
+    local OSD_TYPE=$1
+    local NUM_OSD=$2
+    local NUM_REACTORS=$3
+    local BAL_KEY=$4
+    local NUM_ALIEN_THREADS=7 # default
+
+    if [ "$OSD_TYPE" == "classic" ]; then
+        TEST_TITLE="(${OSD_TYPE}) $NUM_OSD OSD classic, fixed ${FIO_SPEC}"
+        VSTART_CMD="MDS=0 MON=1 OSD=${NUM_OSD} MGR=1  taskset -ac '${test_row[vstart_cpu_set]}' /ceph/src/vstart.sh\
+            --new -x --localhost --without-dashboard --redirect-output ${osd_be_table[blue]} ${test_row[store_devs]}\
+            --no-restart"
+        TEST_NAME="${OSD_TYPE}_${NUM_OSD}osd_${FIO_SPEC}_${SUFFIX}"
+    else
+        TEST_TITLE="(${OSD_TYPE}) $NUM_OSD OSD crimson, $NUM_REACTORS reactor,  fixed ${FIO_SPEC}"
+        # Default does not respect the balance test_row[vstart_cpu_set], but balanced does
+        # # Disabling taskset for Crimson
+        # TODO: will need FCM options here eventually
+        VSTART_CMD="MDS=0 MON=1 OSD=${NUM_OSD} MGR=1 /ceph/src/vstart.sh\
+            --new -x --localhost --without-dashboard --redirect-output ${osd_be_table[${OSD_TYPE}]} ${test_row[store_devs]}\
+            --crimson ${bal_ops_table[${BAL_KEY}]} --crimson-smp ${NUM_REACTORS}\
+            -o 'crimson_prometheus_port_base = 9400' -o 'crimson_prometheus_address = 0.0.0.0' --no-restart"
+
+        TEST_NAME="${OSD_TYPE}_${NUM_OSD}osd_${NUM_REACTORS}reactor_${FIO_SPEC}_${BAL_KEY}_${SUFFIX}"
+
+        if [ "$OSD_TYPE" == "blue" ]; then
+            NUM_ALIEN_THREADS=$(( 4 * NUM_OSD * NUM_REACTORS ))
+            TEST_TITLE="${TEST_TITLE} alien_num_threads=${NUM_ALIEN_THREADS}"
+            VSTART_CMD="${VSTART_CMD}  --crimson-alien-num-threads $NUM_ALIEN_THREADS"
+            TEST_NAME="${OSD_TYPE}_${NUM_OSD}osd_${NUM_REACTORS}reactor_${NUM_ALIEN_THREADS}at_${FIO_SPEC}_${BAL_KEY}_${SUFFIX}"
+        fi
+    fi
+}
+
+#########################################
+# Bring up the cluster for one matrix cell, or validate the reused one.
+# Args: OSD_TYPE test_name
+# Returns non-zero when the cluster is not usable, so the caller skips the cell.
+fun_cluster_create() {
+    local OSD_TYPE=$1
+    local test_name=$2
+    local log="${RUN_DIR}/${test_name}_test_run.log"
+    local live_osds=0
+
+    if fun_reusing_cluster; then
+        echo -e "${GREEN}== Reusing the running cluster (-x): skipping vstart.sh ==${NC}" | tee -a "${log}"
+        echo "Skipped cluster creation: ${VSTART_CMD}" >> "${log}"
+        [ -f /ceph/build/vstart_environment.sh ] && source /ceph/build/vstart_environment.sh
+        if ! ceph status >/dev/null 2>&1; then
+            echo -e "${RED}== No running cluster found: start one first, or drop -x ==${NC}" | tee -a "${log}"
+            return 1
+        fi
+        # The matrix dimensions belong to the test plan; we cannot impose them
+        # on a cluster we did not create. Say so, because the test name still
+        # encodes them and would otherwise be misleading.
+        live_osds=$(ceph osd ls 2>/dev/null | wc -l)
+        echo -e "${GREEN}== NOTE: test plan asks for ${NUM_OSD} OSD / ${NUM_REACTORS} reactor(s); the reused cluster has ${live_osds} OSD(s) and is NOT reconfigured ==${NC}" | tee -a "${log}"
+        return 0
+    fi
+
+    # Run the command to start the cluster, and redirect the output to a log file
+    eval "${VSTART_CMD}" >> "${log}"
+
+    if [ "$OSD_TYPE" == "classic" ]; then
+        # Manually set the OSD process affinity:
+        for x in $(pgrep osd); do
+            eval "taskset -a -c -p ${test_row[vstart_cpu_set]} $x" >> "${log}"
+        done
+    fi
+
+    echo "$(date) Sleeping for 10 secs..."
+    sleep 10 # wait until all OSD online, pgrep?
+    [ -f /ceph/build/vstart_environment.sh ] && source /ceph/build/vstart_environment.sh
+    return 0
+}
+
+#########################################
+# Cluster-wide settings that must hold for every run, whether the cluster was
+# just created or is being reused.
+fun_cluster_tune() {
+    ## Disabling grid temporarly
+    ##fun_show_grid $test_name
+    #mon_dump_osd_threads ${test_name}
+    ${SCRIPT_DIR}/cephlogoff.sh 2>&1 > /dev/null
+    echo "ceph osd pool set noautoscale"
+    ceph osd pool set noautoscale
+    # Turn off balancer to avoid moving PGs
+    ceph balancer off
+    # Turn off deep scrub
+    ceph osd set nodeep-scrub
+    # Turn off scrub
+    ceph osd set noscrub
+}
+
+#########################################
+# Create the pool and, for RBD, the images the workload needs.
+# Args: test_name
+# TODO: make it agnostic of pool details, so can run for RADOS as well as RBD
+fun_pool_setup() {
+    local test_name=$1
+    local log="${RUN_DIR}/${test_name}_test_run.log"
+    local rbd_size=""
+
+    case "${test_row[pool_type]}" in
+        rados)
+            echo "$(date) RADOS..."
+            # Simply create a pool for RADOS
+            echo "ceph osd pool create ${test_row['pool_type']} ${test_row['pool_size']} && ceph status;"
+            ceph osd pool create ${test_row['pool_type']} ${test_row['pool_size']}
+            ceph osd pool set ${test_row['pool_type']} size 1 --yes-i-really-mean-it && ceph status;
+            ceph osd pool ls;
+            rados df;
+            ;;
+        rbd)
+            echo "$(date) RBD..."
+            if [ "${test_row['fio_type']}" == "custom" ]; then
+                fun_mkrbd_custom "$test_name" ${RUN_DIR} test_row
+            else
+                fun_run_regen_fio_files test_row
+                rbd_size=${test_row[rbd_size]^^} # convert to uppercase, since rbd bench needs it in that format
+                ${SCRIPT_DIR}/cephmkrbd.sh -n ${test_row[rbd_num_images]} -s $rbd_size \
+                    -p ${test_row[pool_type]} -z ${test_row[pool_size]} 2>&1  >> "${log}"
+            fi
+            ;;
+        *)
+            echo "$(date) Other pool_type ${test_row[pool_type]} legacy..."
+            #&& \${SCRIPT_DIR}/cpu-map.sh  -n osd -g "alien:4-31"
+            ;;
+    esac
+}
+
+#########################################
+# Run the configured FIO workload for one matrix cell.
+# Args: OSD_TYPE test_name
+fun_fio_execute() {
+    local OSD_TYPE=$1
+    local test_name=$2
+    local rw=""
+    local io=""
+
+    case "${test_row[fio_type]}" in
+        "custom")
+            echo "$(date) Starting FIO... ${test_row[fio_type]} "
+            # Start monitoring OSD performance in the background
+            # ${SCRIPT_DIR}/monitoring.sh -d ${RUN_DIR} -p $test_name &
+            fun_run_fio_custom $OSD_TYPE "$test_name" ${RUN_DIR} test_row
+            fun_zip_results_custom "$test_name"
+            ;;
+        "catalog") #predefined .fio files
+            fun_run_fio "$test_name" "${test_row[fio_workload]}"
+            echo "$(date) FIO ${fio_pid} completed: $test_name ${test_row[fio_workload]}"
+            # Enable when FIO be invoked via fio_utils.sh instead of via run_fio.sh
+            #fun_wait_fio $fio_pid
+            ;;
+        "fio_bench")
+            for rw in $(IFS=','; echo ${test_row[fio_workload]}); do
+                # Invoke the fio_bench.sh over the range of iodepth
+                for io in $(IFS=','; echo ${test_row[fio_iodepth]}); do
+                    RW=${rw} IODEPTH=${io} LOGDIR=${RUN_DIR}/${test_name} JOBDIR=${RUN_DIR}/${test_name} RUNTIME=300 RAMP_TIME=30 OSD_TYPE=seastore REPLICA_NUM=${test_row[replica_num]} ${SCRIPT_DIR}/fio_bench.sh
+                    echo "$(date) FIO ${io} completed: $test_name ${rw}"
+                done # iodepth
+                # archive the results for this rw test
+                zip -9mrq ${RUN_DIR}/${test_name}_${rw}.zip ${RUN_DIR}/${test_name}/
+            done # rw
+            ;;
+    esac
+}
+
+#########################################
+# Tear down after one matrix cell.
+# When reusing a cluster (-x) we must not stop it: drop the pool instead so the
+# next cell starts from a clean one.
+# Args: OSD_TYPE test_name
+fun_cluster_teardown() {
+    local OSD_TYPE=$1
+    local test_name=$2
+    local log="${RUN_DIR}/${test_name}_test_run.log"
+    local pool_name="${test_row[pool_type]}"
+
+    if fun_reusing_cluster; then
+        if [ -z "${pool_name}" ]; then
+            echo -e "${GREEN}== Reusing cluster: no pool_type set, nothing to drop ==${NC}" | tee -a "${log}"
+            return 0
+        fi
+        echo -e "${GREEN}== Reusing cluster: dropping pool ${pool_name} instead of stopping ==${NC}" | tee -a "${log}"
+        # Pool deletion is refused unless the monitors allow it.
+        ceph config set mon mon_allow_pool_delete true >> "${log}" 2>&1
+        ceph osd pool delete "${pool_name}" "${pool_name}" --yes-i-really-really-mean-it >> "${log}" 2>&1 || \
+            echo -e "${RED}== Could not delete pool ${pool_name}; the next run may reuse it ==${NC}" | tee -a "${log}"
+        return 0
+    fi
+
+    # Should be a neater way to stop the cluster
+    pushd /ceph/build
+    if [ "$OSD_TYPE" == "classic" ]; then
+        /ceph/src/stop.sh
+    else
+        /ceph/src/stop.sh --crimson
+    fi
+    popd
+    sleep 60
+}
+
 #########################################
 # Run balanced vs default CPU core/reactor distribution in Crimson using either Cyan, Seastore or  Bluestore
 # Cluster creation iterating over the number of OSDs and reactors
@@ -434,157 +662,27 @@ fun_run_fixed_bal_tests() {
             #{dict[fio_iodepth]}); 
             for NUM_REACTORS in $(IFS=','; echo ${test_row[reactor_range]}); do
 
-                if [ "$OSD_TYPE" == "classic" ]; then
-                    title="(${OSD_TYPE}) $NUM_OSD OSD classic, fixed ${FIO_SPEC}"
-                    cmd="MDS=0 MON=1 OSD=${NUM_OSD} MGR=1  taskset -ac '${test_row[vstart_cpu_set]}' /ceph/src/vstart.sh\
-                        --new -x --localhost --without-dashboard --redirect-output ${osd_be_table[blue]} ${test_row[store_devs]}\
-                        --no-restart"
-                    # -- disabling this
-                    test_name="${OSD_TYPE}_${NUM_OSD}osd_${FIO_SPEC}_${SUFFIX}"
+                fun_build_cluster_cmd "${OSD_TYPE}" "${NUM_OSD}" "${NUM_REACTORS}" "${BAL_KEY}"
+                title="${TEST_TITLE}"
+                test_name="${TEST_NAME}"
 
-                else
-                    title="(${OSD_TYPE}) $NUM_OSD OSD crimson, $NUM_REACTORS reactor,  fixed ${FIO_SPEC}" 
-                    # Default does not respect the balance test_row[vstart_cpu_set], but balanced does
-                    # # Disabling taskset for Crimson
-                    #cmd="MDS=0 MON=1 OSD=${NUM_OSD} MGR=1 taskset -ac '${test_row[vstart_cpu_set]}' /ceph/src/vstart.sh\
-                    # TODO: will need FCM options here eventually
-                    cmd="MDS=0 MON=1 OSD=${NUM_OSD} MGR=1 /ceph/src/vstart.sh\
-                        --new -x --localhost --without-dashboard --redirect-output ${osd_be_table[${OSD_TYPE}]} ${test_row[store_devs]}\
-                        --crimson ${bal_ops_table[${BAL_KEY}]} --crimson-smp ${NUM_REACTORS}\
-                        -o 'crimson_prometheus_port_base = 9400' -o 'crimson_prometheus_address = 0.0.0.0' --no-restart"
-
-                        # " --valgrind_osd 'memcheck'"
-
-                        test_name="${OSD_TYPE}_${NUM_OSD}osd_${NUM_REACTORS}reactor_${FIO_SPEC}_${BAL_KEY}_${SUFFIX}"
-
-                        if [ "$OSD_TYPE" == "blue" ]; then
-                            NUM_ALIEN_THREADS=$(( 4 *NUM_OSD * NUM_REACTORS ))
-                            title="${title} alien_num_threads=${NUM_ALIEN_THREADS}"
-                            cmd="${cmd}  --crimson-alien-num-threads $NUM_ALIEN_THREADS"
-                            test_name="${OSD_TYPE}_${NUM_OSD}osd_${NUM_REACTORS}reactor_${NUM_ALIEN_THREADS}at_${FIO_SPEC}_${BAL_KEY}_${SUFFIX}"
-                        fi
-                fi
                 echo -e "${GREEN}== Title: ${title}==${NC}"
                 echo "Test name: $test_name"
-                # For later: try number of alien cores = 4 * number of backend CPU cores (= crimson-smp)
-                echo "${cmd}"  | tee -a "${RUN_DIR}/${test_name}_test_run.log"
-                if [ "${SKIP_EXEC}" = true ]; then
-                    echo "Test: $test_name" >> "${RUN_DIR}/${test_name}_test_run.log"
-                    echo "Command: ${cmd}" >> "${RUN_DIR}/${test_name}_test_run.log"
-                else 
-                    eval "$cmd" >> "${RUN_DIR}/${test_name}_test_run.log"
-                fi
+                # For later: try number of alien cores = 4 * number of backend CPU cores (= crimson-smp)
+                echo "${VSTART_CMD}"  | tee -a "${RUN_DIR}/${test_name}_test_run.log"
 
-                if [ "$OSD_TYPE" == "classic" ]; then
-                    # Manually set the OSD process affinity: 
-                    for x in $(pgrep osd); do 
-                        cmd="taskset -a -c -p ${test_row[vstart_cpu_set]} $x";
-                        if [ "${SKIP_EXEC}" = true ]; then
-                            echo "${cmd}"  | tee >> ${RUN_DIR}/${test_name}_test_run.log
-                        else 
-                            eval "$cmd" >> ${RUN_DIR}/${test_name}_test_run.log
-                        fi 
-                    done
-                fi
-
-                if [ "${SKIP_EXEC}" = true ]; then
+                ## Cluster creation (skipped, and only validated, when -x is given)
+                if ! fun_cluster_create "${OSD_TYPE}" "${test_name}"; then
                     continue
                 fi
-
-                echo "$(date) Sleeping for 10 secs..."
-                sleep 10 # wait until all OSD online, pgrep?
-                [ -f /ceph/build/vstart_environment.sh ] && source /ceph/build/vstart_environment.sh
-
-                ## Disabling grid temporarly
-                ##fun_show_grid $test_name
-                #mon_dump_osd_threads ${test_name}
-                ${SCRIPT_DIR}/cephlogoff.sh 2>&1 > /dev/null 
-                echo "ceph osd pool set noautoscale"
-                ceph osd pool set noautoscale
-                # Turn off balancer to avoid moving PGs
-                ceph balancer off
-                # Turn off deep scrub
-                ceph osd set nodeep-scrub
-                # Turn off scrub
-                ceph osd set noscrub
-                # Preliminary: simply collect the threads from OSD to verify its as expected
-                # TODO: make it agnostic of pool details, so can run for RADOs as well as RBD
-                case "${test_row[pool_type]}" in
-                    rados)
-                        echo "$(date) RADOS..."
-                        # Simply create a pool for RADOS
-                        #ceph osd pool create crimsonpool 128 128 && \; 
-                        #pool_name="${RBD_POOL_NAME:-crimsonpool}"
-                        echo "ceph osd pool create ${test_row['pool_type']} ${test_row['pool_size']} && ceph status;"
-                        ceph osd pool create ${test_row['pool_type']} ${test_row['pool_size']} 
-                        ceph osd pool set ${test_row['pool_type']} size 1 --yes-i-really-mean-it && ceph status;
-                        ceph osd pool ls;
-                        rados df; 
-                        ;;
-                    rbd)
-                        echo "$(date) RBD..."
-                        if [ "${test_row['fio_type']}" == "custom" ]; then
-                            fun_mkrbd_custom "$test_name" ${RUN_DIR} test_row
-                        else
-                            fun_run_regen_fio_files test_row
-                            rbd_size=${test_row[rbd_size]^^} # convert to uppercase, since rbd bench needs it in that format
-                            ${SCRIPT_DIR}/cephmkrbd.sh -n ${test_row[rbd_num_images]} -s $rbd_size \
-                                -p ${test_row[pool_type]} -z ${test_row[pool_size]} 2>&1  >> ${RUN_DIR}/${test_name}_test_run.log 
-                        fi
-                        ;;
-                    *)
-                        echo "$(date) Other pool_type ${test_row[pool_type]} legacy..."
-                        #&& \${SCRIPT_DIR}/cpu-map.sh  -n osd -g "alien:4-31"
-                        ;;
-                esac
-
-                # Start FIO:
-                #( fun_run_fio $test_name ) & 
-                #fio_pid=$!
-                case "${test_row[fio_type]}" in 
-                    "custom")
-                        echo "$(date) Starting FIO... ${test_row[fio_type]} "
-                        # Start monitoring OSD performance in the background
-                        # ${SCRIPT_DIR}/monitoring.sh -d ${RUN_DIR} -p $test_name &
-                        fun_run_fio_custom $OSD_TYPE "$test_name" ${RUN_DIR} test_row
-                        # zip all the .json files produced by FIO in the run dir for this test
-                        #find ${RUN_DIR} -name "${test_name}_*.json" -exec gzip -9fq {} \;
-                        #cd ${RUN_DIR} && tar -czf ${test_name}_fio_results.tar.gz ${test_name}_*.json && rm -f ${test_name}_*.json
-                        # Kill all monitoring jobs, since we are going to stop the cluster,
-                        # and we want to avoid the watchdog to kill the script before we
-                        # can collect the results
-                        fun_zip_results_custom "$test_name"
-                        ;;
-                    "catalog") #predefined .fio files
-                        fun_run_fio "$test_name" "${test_row[fio_workload]}"
-                        echo "$(date) FIO ${fio_pid} completed: $test_name ${test_row[fio_workload]}"
-                        # Enable when FIO be invoked via fio_utils.sh instead of via run_fio.sh
-                        #fun_wait_fio $fio_pid
-                        ;;
-                    "fio_bench")
-                        for rw in $(IFS=','; echo ${test_row[fio_workload]}); do 
-                            # Invoke the fio_bench.sh over the range of iodepth
-                            for io in $(IFS=','; echo ${test_row[fio_iodepth]}); do 
-                                RW=${rw} IODEPTH=${io} LOGDIR=${RUN_DIR}/${test_name} JOBDIR=${RUN_DIR}/${test_name} RUNTIME=300 RAMP_TIME=30 OSD_TYPE=seastore REPLICA_NUM=${test_row[replica_num]} ${SCRIPT_DIR}/fio_bench.sh
-                                # -p ${test_row[pool_type]} -n ${test_row[rbd_num_images]} \
-                                #     -s ${test_row[rbd_size]} -j ${test_row[fio_numjobs]} -b ${test_row[fio_blocksize]} \
-                                #     -c ${test_row[fio_cpu_set]} -d ${RUN_DIR} -t $test_name 2>&1 >> ${RUN_DIR}/${test_name}_test_run.log
-                                echo "$(date) FIO ${io} completed: $test_name ${rw}"
-                            done # iodepth
-                            # archive the results for this rw test 
-                            zip -9mrq ${RUN_DIR}/${test_name}_${rw}.zip ${RUN_DIR}/${test_name}/
-                        done # rw
-                        ;;
-                esac
-                # Should be a neater way to stop the cluster
-                pushd /ceph/build #&& ./stop.sh --crimson && popd
-                if [ "$OSD_TYPE" == "classic" ]; then
-                    /ceph/src/stop.sh
-                else
-                    /ceph/src/stop.sh --crimson
-                fi
-                popd
-                sleep 60
+                ## Cluster-wide settings
+                fun_cluster_tune
+                ## Pool / RBD image setup
+                fun_pool_setup "${test_name}"
+                ## Workload
+                fun_fio_execute "${OSD_TYPE}" "${test_name}"
+                ## Teardown: stop the cluster, or just drop the pool when reusing
+                fun_cluster_teardown "${OSD_TYPE}" "${test_name}"
             done # reactors
         done # NUM_OSD
         # rotate log files if they exist
