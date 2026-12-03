@@ -34,7 +34,7 @@ export NUM_SAMPLES=$(( RUNTIME / DELAY_SAMPLES ))
 
 #############################################################################################
 test_row['osd']="3"
-test_row['reactor_range']="1,8"
+test_row['reactor_range']="4" # current value 1,8"
 test_row['store_devs']="/dev/nvme6n1p2,/dev/nvme7n1p2,/dev/nvme8n1p2"
 test_row['vstart_cpu_set']="${VSTART_CPU_CORES}"
 test_row['pool_type']="other"
@@ -46,7 +46,7 @@ test_row['fio_iodepth']="1,2,4,8,16,32,64"
 test_row['rbd_size']="4g"
 test_row['rbd_num_images']="8"
 test_row['fio_type']="fio_bench"
-test_row['replica_num']="1"
+test_row['replica_num']="3"
 test_row['fio_workload']="randwrite,randread"
 string=$(declare -p test_row)
 test_table["2"]=${string}
