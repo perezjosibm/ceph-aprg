@@ -697,6 +697,170 @@ class TestClusterLifecycle(unittest.TestCase):
         create.assert_not_called()
 
 
+class TestFioMetricsExport(unittest.TestCase):
+    """Tests for pushing FIO results to Prometheus/Grafana (--export-metrics).
+
+    The metric names and labels asserted here are the contract with
+    prometheus/ceph_fio_correlation_dashboard.json.
+    """
+
+    FIO_JSON = {
+        "global options": {"rw": "randwrite", "bs": "4k", "iodepth": "32"},
+        "jobs": [
+            {
+                "read": {"io_bytes": 0, "iops": 0.0, "bw_bytes": 0, "clat_ns": {}},
+                "write": {
+                    "io_bytes": 1048576,
+                    "iops": 12345.6,
+                    "bw_bytes": 50593382,
+                    "clat_ns": {"mean": 2500000.0,
+                                "percentile": {"99.000000": 9000000.0}},
+                },
+            }
+        ],
+    }
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.runner = BalancedOSDRunner(self.temp_dir)
+        self.runner.run_dir = self.temp_dir
+        self.runner.export_metrics = True
+        self.runner.pushgateway_url = "http://pg:9091"
+        self.runner.grafana_url = "http://grafana:3000"
+        self.runner.grafana_token = "token"
+        self.json_path = os.path.join(self.temp_dir, "fio_t1.json")
+        with open(self.json_path, "w") as fh:
+            json.dump(self.FIO_JSON, fh)
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+    # ---------------- parsing ----------------
+
+    def test_summary_rows_extracts_write(self):
+        rows = self.runner.fio_summary_rows(self.json_path)
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["op"], "write")
+        self.assertEqual(row["rw"], "randwrite")
+        self.assertEqual(row["bs"], "4k")
+        self.assertAlmostEqual(row["iops"], 12345.6)
+        self.assertEqual(row["bw_bytes"], 50593382)
+
+    def test_summary_rows_converts_ns_to_ms(self):
+        row = self.runner.fio_summary_rows(self.json_path)[0]
+        self.assertAlmostEqual(row["lat_mean_ms"], 2.5)
+        self.assertAlmostEqual(row["lat_p99_ms"], 9.0)
+
+    def test_summary_rows_skips_untouched_direction(self):
+        """A read-less run must not publish a flat zero read series."""
+        ops = [r["op"] for r in self.runner.fio_summary_rows(self.json_path)]
+        self.assertNotIn("read", ops)
+
+    def test_summary_rows_missing_file_is_empty(self):
+        self.assertEqual(self.runner.fio_summary_rows("/nope/fio.json"), [])
+
+    def test_summary_rows_bad_json_is_empty(self):
+        bad = os.path.join(self.temp_dir, "bad.json")
+        with open(bad, "w") as fh:
+            fh.write("{not json")
+        self.assertEqual(self.runner.fio_summary_rows(bad), [])
+
+    # ---------------- pushgateway ----------------
+
+    @patch('run_test_plan.requests')
+    def test_push_uses_run_id_as_grouping_key(self, mock_requests):
+        mock_requests.post.return_value = Mock(raise_for_status=Mock())
+        self.runner.push_fio_metrics("run-1", self.json_path)
+        url = mock_requests.post.call_args[0][0]
+        self.assertEqual(url, "http://pg:9091/metrics/job/fio_benchmark/run_id/run-1")
+
+    @patch('run_test_plan.requests')
+    def test_push_body_omits_run_id_label(self, mock_requests):
+        """Repeating a grouping key in the body makes the Pushgateway 400."""
+        mock_requests.post.return_value = Mock(raise_for_status=Mock())
+        self.runner.push_fio_metrics("run-1", self.json_path)
+        body = mock_requests.post.call_args.kwargs["data"].decode()
+        self.assertNotIn("run_id=", body)
+
+    @patch('run_test_plan.requests')
+    def test_push_emits_the_four_dashboard_metrics(self, mock_requests):
+        mock_requests.post.return_value = Mock(raise_for_status=Mock())
+        self.runner.push_fio_metrics("run-1", self.json_path)
+        body = mock_requests.post.call_args.kwargs["data"].decode()
+        for metric in ("fio_iops", "fio_bandwidth_bytes",
+                       "fio_latency_mean_ms", "fio_latency_p99_ms"):
+            self.assertIn(metric + "{", body)
+
+    @patch('run_test_plan.requests')
+    def test_push_includes_extra_labels(self, mock_requests):
+        mock_requests.post.return_value = Mock(raise_for_status=Mock())
+        self.runner.push_fio_metrics("run-1", self.json_path,
+                                     labels={"osd_type": "crimson"})
+        body = mock_requests.post.call_args.kwargs["data"].decode()
+        self.assertIn('osd_type="crimson"', body)
+
+    @patch('run_test_plan.requests')
+    def test_push_survives_transport_error(self, mock_requests):
+        mock_requests.post.side_effect = RuntimeError("connection refused")
+        self.assertFalse(self.runner.push_fio_metrics("run-1", self.json_path))
+
+    def test_push_with_no_results_is_false(self):
+        self.assertFalse(self.runner.push_fio_metrics("run-1", "/nope/fio.json"))
+
+    # ---------------- grafana annotation ----------------
+
+    @patch('run_test_plan.requests')
+    def test_annotation_is_a_region_tagged_fio(self, mock_requests):
+        mock_requests.post.return_value = Mock(raise_for_status=Mock())
+        self.runner.create_grafana_annotation("run-1", 1000, 2000)
+        payload = mock_requests.post.call_args.kwargs["json"]
+        self.assertEqual(payload["time"], 1000)
+        self.assertEqual(payload["timeEnd"], 2000)
+        self.assertIn("fio", payload["tags"])
+
+    @patch('run_test_plan.requests')
+    def test_annotation_does_not_duplicate_fio_tag(self, mock_requests):
+        mock_requests.post.return_value = Mock(raise_for_status=Mock())
+        self.runner.create_grafana_annotation("run-1", 1, 2, tags=["fio", "crimson"])
+        tags = mock_requests.post.call_args.kwargs["json"]["tags"]
+        self.assertEqual(tags.count("fio"), 1)
+
+    @patch('run_test_plan.requests')
+    def test_annotation_skipped_without_token(self, mock_requests):
+        self.runner.grafana_token = ""
+        self.assertFalse(self.runner.create_grafana_annotation("run-1", 1, 2))
+        mock_requests.post.assert_not_called()
+
+    @patch('run_test_plan.requests')
+    def test_annotation_survives_transport_error(self, mock_requests):
+        mock_requests.post.side_effect = RuntimeError("boom")
+        self.assertFalse(self.runner.create_grafana_annotation("run-1", 1, 2))
+
+    # ---------------- opt-in behaviour ----------------
+
+    @patch('run_test_plan.requests')
+    def test_export_is_opt_in(self, mock_requests):
+        """Without --export-metrics nothing is published."""
+        self.runner.export_metrics = False
+        self.runner.export_fio_results("t1", 1, 2)
+        mock_requests.post.assert_not_called()
+
+    @patch('run_test_plan.requests')
+    def test_export_pushes_and_annotates(self, mock_requests):
+        mock_requests.post.return_value = Mock(raise_for_status=Mock())
+        self.runner.export_fio_results("t1", 1000, 2000)
+        urls = [c[0][0] for c in mock_requests.post.call_args_list]
+        self.assertTrue(any("/metrics/job/fio_benchmark/" in u for u in urls))
+        self.assertTrue(any(u.endswith("/api/annotations") for u in urls))
+
+    @patch('run_test_plan.requests')
+    def test_export_without_results_file_is_quiet(self, mock_requests):
+        self.runner.export_fio_results("does_not_exist", 1, 2)
+        mock_requests.post.assert_not_called()
+
+
 class TestMainFunction(unittest.TestCase):
     """Test the main function and CLI argument parsing.
 

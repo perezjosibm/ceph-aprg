@@ -20,7 +20,13 @@ import threading
 import time
 
 # from pathlib import Path
-from typing import Dict, Any, Optional
+from typing import Dict, Any, List, Optional
+from urllib.parse import quote
+
+try:
+    import requests
+except ImportError:  # pragma: no cover - exporting is optional
+    requests = None  # type: ignore[assignment]
 # Tuple, List, Optional, Union
 
 from perf_test_plan import (
@@ -98,6 +104,16 @@ class BalancedOSDRunner:
         # recreated, and the cluster is left running at the end.  Mirrors
         # REUSE_CLUSTER in run_osd_utils.sh.
         self.reuse_cluster = False
+        # Export of FIO results to Prometheus (Pushgateway) and Grafana
+        # (region annotations), enabled with --export-metrics.  Defaults come
+        # from the environment so the compose stack can set them once.
+        # Metric names and labels match prometheus/ceph_fio_correlation_dashboard.json.
+        self.export_metrics = False
+        self.pushgateway_url = os.environ.get(
+            "PUSHGATEWAY_URL", "http://prometheus-pushgateway:9091"
+        )
+        self.grafana_url = os.environ.get("GRAFANA_URL", "http://grafana:3000")
+        self.grafana_token = os.environ.get("GRAFANA_API_TOKEN", "")
         self.regen = True  # always regenerate the .fio jobs by default
         self.fio_pid = 0
         self.pid_watchdog = 0
@@ -331,11 +347,12 @@ class BalancedOSDRunner:
             for numjobs in workload.numjobs:
                 logger.info(f"Running FIO with numjobs={numjobs}, iodepth={iodepth}...")
                 # fio_opts = f"--numjobs={numjobs} --iodepth={iodepth}"
+                fio_test_name = f"{test_name}_{numjobs}nj_{iodepth}iodepth"
                 ctx = {
                     "benchmark": bench,
                     "workload": workload,
                     "cfg": cfg,
-                    "test_name": f"{test_name}_{numjobs}nj_{iodepth}iodepth",
+                    "test_name": fio_test_name,
                     "numjobs": numjobs,
                     "iodepth": iodepth,
                     "script_dir": self.script_dir,
@@ -344,11 +361,25 @@ class BalancedOSDRunner:
                 # self.fio_pid = self.run_fio_bench(bench, workload, cfg, test_name, fio_opts)
                 # Create and configure a FioRunner (imported from run_fio)
                 fio_runner = FioRunnerCustom(ctx)
+                # Bracket the run so the Grafana annotation covers exactly the
+                # window the OSD-side series need to be read against.
+                start_ms = int(time.time() * 1000)
                 self.fio_pid = fio_runner.run()
                 logger.info(
                     f"{time.strftime('%Y-%m-%d %H:%M:%S')} FIO custom started: {test_name}, pid: {self.fio_pid} =="
                 )
                 self.wait_for_fio()
+                self.export_fio_results(
+                    fio_test_name,
+                    start_ms,
+                    int(time.time() * 1000),
+                    labels={
+                        "test_name": test_name,
+                        "osd_type": str(getattr(cfg, "osd_type", "")),
+                        "osd_backend": str(getattr(cfg, "osd_backend", "")),
+                        "numjobs": str(numjobs),
+                    },
+                )
 
     def mk_pool(self, pool_name: str, pool_size: int, replica_size: int = 1):
         """
@@ -791,6 +822,175 @@ class BalancedOSDRunner:
             return False
         return True
 
+    # ------------------------------------------------------------------
+    # FIO result export: Prometheus Pushgateway + Grafana annotations.
+    #
+    # Modelled on run_fio_benchmark.py.  FIO is a one-shot client-side run, so
+    # Prometheus cannot scrape it: the summary is pushed to a Pushgateway
+    # instead, and the run window is marked in Grafana with a region
+    # annotation so the client numbers line up with the OSD-side time series.
+    #
+    # The metric names and label set below are the contract with
+    # prometheus/ceph_fio_correlation_dashboard.json -- do not rename them
+    # without updating that dashboard (and the merged one it feeds).
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def fio_summary_rows(json_path: str) -> List[Dict]:
+        """Parse an fio --output-format=json file into one row per direction.
+
+        Returns an empty list when the file is missing or unparsable, so that a
+        failed export can never take the benchmark down with it.
+        """
+        try:
+            with open(json_path, "r") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError) as exc:
+            logger.warning(f"{RED}== Cannot read FIO results {json_path}: {exc} =={NC}")
+            return []
+
+        jobs = data.get("jobs") or []
+        if not jobs:
+            logger.warning(f"{RED}== No jobs in FIO results {json_path} =={NC}")
+            return []
+
+        # With --group_reporting the aggregated stats live in jobs[0]
+        job = jobs[0]
+        opts = data.get("global options", {}) or {}
+        rows: List[Dict] = []
+        for op in ("read", "write"):
+            op_data = job.get(op, {}) or {}
+            # Skip a direction the workload never touched, otherwise every
+            # read-only run also publishes a flat zero write series.
+            if not op_data.get("io_bytes"):
+                continue
+            clat_ns = op_data.get("clat_ns", {}) or {}
+            percentiles = clat_ns.get("percentile", {}) or {}
+            rows.append(
+                {
+                    "op": op,
+                    "rw": opts.get("rw", "unknown"),
+                    "bs": opts.get("bs", "unknown"),
+                    "iodepth": opts.get("iodepth", "unknown"),
+                    "iops": op_data.get("iops", 0.0),
+                    "bw_bytes": op_data.get("bw_bytes", 0),
+                    "lat_mean_ms": clat_ns.get("mean", 0.0) / 1_000_000.0,
+                    "lat_p99_ms": percentiles.get("99.000000", 0.0) / 1_000_000.0,
+                }
+            )
+        return rows
+
+    def push_fio_metrics(self, run_id: str, json_path: str, labels: Optional[Dict] = None) -> bool:
+        """Push the FIO summary for one run to the Prometheus Pushgateway.
+
+        `run_id` is the Pushgateway grouping key, so it must NOT be repeated in
+        the metric labels: the Pushgateway attaches grouping labels to every
+        series it exposes, and rejects a push whose body re-declares one.
+        """
+        rows = self.fio_summary_rows(json_path)
+        if not rows:
+            return False
+
+        extra = "".join(f',{k}="{v}"' for k, v in sorted((labels or {}).items()))
+        lines = [
+            "# TYPE fio_iops gauge",
+            "# TYPE fio_bandwidth_bytes gauge",
+            "# TYPE fio_latency_mean_ms gauge",
+            "# TYPE fio_latency_p99_ms gauge",
+        ]
+        for r in rows:
+            sel = f'op="{r["op"]}",rw="{r["rw"]}",bs="{r["bs"]}",iodepth="{r["iodepth"]}"{extra}'
+            lines.append(f'fio_iops{{{sel}}} {r["iops"]}')
+            lines.append(f'fio_bandwidth_bytes{{{sel}}} {r["bw_bytes"]}')
+            lines.append(f'fio_latency_mean_ms{{{sel}}} {r["lat_mean_ms"]:.4f}')
+            lines.append(f'fio_latency_p99_ms{{{sel}}} {r["lat_p99_ms"]:.4f}')
+        payload = "\n".join(lines) + "\n"
+
+        url = (
+            f"{self.pushgateway_url}/metrics/job/fio_benchmark"
+            f"/run_id/{quote(run_id, safe='')}"
+        )
+        try:
+            resp = requests.post(url, data=payload.encode(), timeout=10)
+            resp.raise_for_status()
+        except Exception as exc:  # noqa: BLE001 - export must never abort a run
+            logger.error(f"{RED}== Failed pushing FIO metrics to {url}: {exc} =={NC}")
+            return False
+        logger.info(f"{GREEN}== Pushed FIO metrics for {run_id} =={NC}")
+        return True
+
+    def create_grafana_annotation(
+        self, run_id: str, start_ms: int, end_ms: int, text: str = "", tags: Optional[List[str]] = None
+    ) -> bool:
+        """Mark the FIO run window in Grafana as a region annotation.
+
+        The "fio" tag is required: the correlation dashboard selects
+        annotations by that tag.
+        """
+        if not self.grafana_token:
+            logger.warning(
+                f"{RED}== GRAFANA_API_TOKEN not set, skipping annotation for {run_id} =={NC}"
+            )
+            return False
+
+        payload = {
+            "time": start_ms,
+            "timeEnd": end_ms,
+            "tags": list(dict.fromkeys(["fio"] + (tags or []))),
+            "text": text or f"FIO run: {run_id}",
+        }
+        try:
+            resp = requests.post(
+                f"{self.grafana_url}/api/annotations",
+                headers={
+                    "Authorization": f"Bearer {self.grafana_token}",
+                    "Content-Type": "application/json",
+                },
+                json=payload,
+                timeout=10,
+            )
+            resp.raise_for_status()
+        except Exception as exc:  # noqa: BLE001 - export must never abort a run
+            logger.error(f"{RED}== Failed creating Grafana annotation: {exc} =={NC}")
+            return False
+        logger.info(f"{GREEN}== Annotated FIO window for {run_id} =={NC}")
+        return True
+
+    def export_fio_results(
+        self,
+        fio_test_name: str,
+        start_ms: int,
+        end_ms: int,
+        labels: Optional[Dict] = None,
+    ) -> None:
+        """Publish one finished FIO run, if --export-metrics was given.
+
+        Deliberately swallows every failure: a monitoring problem must not
+        invalidate a benchmark that already ran.
+        """
+        if not self.export_metrics:
+            return
+        if requests is None:
+            logger.error(
+                f"{RED}== --export-metrics needs the 'requests' package; skipping export =={NC}"
+            )
+            return
+        # run_fio.FioRunner writes its JSON as fio_<test_name>.json in run_dir
+        json_path = os.path.join(self.run_dir, f"fio_{fio_test_name}.json")
+        if not os.path.exists(json_path):
+            logger.warning(
+                f"{RED}== No FIO results at {json_path}, nothing to export =={NC}"
+            )
+            return
+        self.push_fio_metrics(fio_test_name, json_path, labels)
+        self.create_grafana_annotation(
+            fio_test_name,
+            start_ms,
+            end_ms,
+            text=f"FIO run: {fio_test_name}",
+            tags=[v for v in (labels or {}).values() if isinstance(v, str)],
+        )
+
     def fio_execute(self, cfg, test_name: str) -> None:
         """Run the configured FIO workloads for one cell of the matrix."""
         for bench_name, bench_data in self.test_plan_data.benchmarks.items():
@@ -828,11 +1028,23 @@ class BalancedOSDRunner:
                     logger.info(
                         f"FIO catalog file for workload {wk} found: {wk_data.fio_catalog}"
                     )
+                    start_ms = int(time.time() * 1000)
                     self.fio_pid = self.run_fio_catalog(cfg, f"{test_name}_{wk}")
                     logger.info(
                         f"{time.strftime('%Y-%m-%d %H:%M:%S')} FIO catalog started: {test_name}, pid: {self.fio_pid} =="
                     )
                     self.wait_for_fio()
+                    self.export_fio_results(
+                        f"{test_name}_{wk}",
+                        start_ms,
+                        int(time.time() * 1000),
+                        labels={
+                            "test_name": test_name,
+                            "workload": str(wk),
+                            "osd_type": str(getattr(cfg, "osd_type", "")),
+                            "osd_backend": str(getattr(cfg, "osd_backend", "")),
+                        },
+                    )
 
     def cluster_teardown(self, cfg, test_name: str) -> None:
         """Tear down after one cell of the matrix.
@@ -950,6 +1162,12 @@ class BalancedOSDRunner:
             self.dry_run = True
         if getattr(args, "reuse_cluster", False):
             self.reuse_cluster = True
+        if getattr(args, "export_metrics", False):
+            self.export_metrics = True
+        if getattr(args, "pushgateway_url", None):
+            self.pushgateway_url = args.pushgateway_url
+        if getattr(args, "grafana_url", None):
+            self.grafana_url = args.grafana_url
         if args.test_plan and os.path.exists(
             os.path.join(self.script_dir, args.test_plan)
         ):
@@ -1069,6 +1287,28 @@ def main():
     )
     parser.add_argument(
         "--dry_run", action="store_true", help="Skip execution (dry run)"
+    )
+    parser.add_argument(
+        "--export-metrics",
+        action="store_true",
+        default=False,
+        help=(
+            "After each FIO run, push its summary (iops, bandwidth, mean/p99 "
+            "latency) to the Prometheus Pushgateway and mark the run window in "
+            "Grafana with a region annotation tagged 'fio'. Requires a "
+            "Pushgateway and GRAFANA_API_TOKEN for the annotation; failures "
+            "are logged and never abort the benchmark."
+        ),
+    )
+    parser.add_argument(
+        "--pushgateway-url",
+        default=None,
+        help="Pushgateway base URL (default $PUSHGATEWAY_URL or http://prometheus-pushgateway:9091)",
+    )
+    parser.add_argument(
+        "--grafana-url",
+        default=None,
+        help="Grafana base URL (default $GRAFANA_URL or http://grafana:3000)",
     )
     parser.add_argument(
         "-x",
