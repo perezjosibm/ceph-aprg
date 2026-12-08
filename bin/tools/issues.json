@@ -68,7 +68,7 @@
         "status": "open"
     },
     {
-      "tracker": "78733",
+      "tracker": "83535",
       "pattern": [  "crimson::os::seastore::LBAMapping::get_intermediate_offset" ],
         "description": "SeaStore: crashed due to unexpected indirect_cursor",
         "status": "open"
