@@ -8,6 +8,12 @@
         "status": "open"
     },
     {
+      "tracker": "84144",
+      "pattern": [ "crimson::os::seastore::onode::lookup_result_t.*Assertion `!is_keys_empty()' failed."],
+        "description": "lookup_result_t",
+        "status": "open"
+    },
+    {
       "tracker": "80968",
       "pattern": [ "void seastar::future_state<U>::set(U&&).*Assertion `_u.st == state::future' failed."],
         "description": "",
@@ -47,6 +53,12 @@
       "tracker": "80205",
       "pattern": [ "bool PeeringState::append_log_entries_update_missing", "ceph_assert(entries.begin()->version > info.last_update)"],
         "description": "bool PeeringState::append_log_entries_update_missing(..) ceph_assert(entries.begin()->version > info.last_update)",
+        "status": "open"
+    },
+    {
+      "tracker": "77753",
+      "pattern": [ "PeeringState::Crashed::Crashed(boost::statechart::state<PeeringState::Crashed, PeeringState::PeeringMachine>::my_context).*, abort(we got a bad state machine event)"],
+        "description": "DeleteInterupted received during WaitDeleteReserved",
         "status": "open"
     },
     {
