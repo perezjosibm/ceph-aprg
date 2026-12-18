@@ -1,0 +1,93 @@
+" =============================================================================
+" vimrc.ceph: Vim configuration for navigating the Ceph/Crimson code base.
+" Installed as /root/.vimrc by ceph-aprg-rocky10-prometheus.docker.
+" Plugins are loaded natively from ~/.vim/pack/ceph/start (no plugin manager).
+" =============================================================================
+set nocompatible
+filetype plugin indent on
+syntax on
+
+colorscheme ron
+set number
+set hidden
+set mouse=a
+set incsearch hlsearch ignorecase smartcase
+set updatetime=300
+set laststatus=2
+set wildmenu
+" Ceph coding style: 2 spaces, no tabs
+set expandtab shiftwidth=2 softtabstop=2 tabstop=2
+set colorcolumn=80
+
+let mapleader = ","
+
+" ---------------------------------------------------------------------------
+" fzf / fzf.vim: fuzzy file, tag and text search
+"   Ctrl-p      files          ,b  open buffers
+"   ,t          project tags   ,bt tags in current buffer
+"   ,g          ripgrep text   ,w  ripgrep word under cursor
+" ---------------------------------------------------------------------------
+set rtp+=/root/.fzf
+nnoremap <C-p>      :Files /ceph/src<CR>
+nnoremap <leader>b  :Buffers<CR>
+nnoremap <leader>t  :Tags<CR>
+nnoremap <leader>bt :BTags<CR>
+nnoremap <leader>g  :Rg<Space>
+nnoremap <leader>w  :Rg <C-r><C-w><CR>
+
+" ---------------------------------------------------------------------------
+" NERDTree / Tagbar: file tree and symbol outline
+" ---------------------------------------------------------------------------
+nnoremap <F7> :NERDTreeToggle<CR>
+nnoremap <F8> :TagbarToggle<CR>
+let g:NERDTreeIgnore = ['\.o$', '\.a$', '\.so$']
+
+" ---------------------------------------------------------------------------
+" gutentags: keep a ctags database up to date, stored outside the source tree
+" Ctrl-] jump to definition, Ctrl-t jump back, g] list all candidates
+" ---------------------------------------------------------------------------
+let g:gutentags_project_root = ['.git']
+let g:gutentags_cache_dir = expand('~/.cache/vim/tags')
+let g:gutentags_ctags_exclude = [
+      \ 'build', 'src/boost', 'src/rocksdb', 'src/seastar', 'src/spdk',
+      \ 'src/dpdk', 'src/googletest', 'src/fmt', 'src/jaegertracing',
+      \ 'src/pybind/mgr/dashboard/frontend', 'node_modules', 'doc', '*.min.js']
+let g:gutentags_ctags_extra_args = ['--fields=+niazS', '--extras=+q',
+      \ '--c++-kinds=+px', '--c-kinds=+px']
+nnoremap g] g<C-]>
+
+" ---------------------------------------------------------------------------
+" a.vim: toggle between header and implementation (:A, :AV, :AS)
+" ---------------------------------------------------------------------------
+nnoremap <leader>a :A<CR>
+
+" ---------------------------------------------------------------------------
+" vim-lsp + clangd: semantic navigation using /ceph/build/compile_commands.json
+" (the image sets CMAKE_EXPORT_COMPILE_COMMANDS=ON)
+"   gd definition   gr references   gi implementation   K hover
+"   ,rn rename      ,o  document symbols
+" ---------------------------------------------------------------------------
+if executable('clangd')
+  augroup ceph_lsp
+    autocmd!
+    autocmd User lsp_setup call lsp#register_server({
+          \ 'name': 'clangd',
+          \ 'cmd': {server_info->['clangd', '--background-index',
+          \   '--compile-commands-dir=/ceph/build', '--header-insertion=never']},
+          \ 'allowlist': ['c', 'cpp', 'objc', 'objcpp'],
+          \ })
+    autocmd User lsp_buffer_enabled call s:on_lsp_buffer_enabled()
+  augroup END
+endif
+
+function! s:on_lsp_buffer_enabled() abort
+  setlocal omnifunc=lsp#complete
+  nmap <buffer> gd         <plug>(lsp-definition)
+  nmap <buffer> gr         <plug>(lsp-references)
+  nmap <buffer> gi         <plug>(lsp-implementation)
+  nmap <buffer> K          <plug>(lsp-hover)
+  nmap <buffer> <leader>rn <plug>(lsp-rename)
+  nmap <buffer> <leader>o  <plug>(lsp-document-symbol-search)
+endfunction
+let g:lsp_diagnostics_enabled = 0
+let g:lsp_document_code_action_signs_enabled = 0

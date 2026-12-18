@@ -40,6 +40,41 @@ RUN dnf group install -y "Development Tools" && \
 # pdsh pdsh-rcmd-ssh gnuplot lnav
 
 # ---------------------------------------------------------------------------
+# Vim setup for navigating the Ceph code base
+#   - ctags (universal-ctags) + gutentags : tag-based jump to definition
+#   - clangd + vim-lsp                    : semantic navigation / references
+#   - fzf + ripgrep                       : fuzzy file / tag / text search
+#   - NERDTree, Tagbar, a.vim, fugitive   : tree, outline, .h/.cc switch, git
+# Plugins use Vim's native package loading (~/.vim/pack/*/start).
+# cscope is not always available: install it only if the repos provide it.
+# ---------------------------------------------------------------------------
+RUN dnf install -y vim-enhanced ctags clang-tools-extra ripgrep && \
+    (dnf install -y cscope || true)
+
+RUN set -eux; \
+    P=/root/.vim/pack/ceph/start; \
+    mkdir -p "$P"; \
+    for repo in \
+        junegunn/fzf.vim \
+        ludovicchabant/vim-gutentags \
+        preservim/nerdtree \
+        preservim/tagbar \
+        tpope/vim-fugitive \
+        vim-scripts/a.vim \
+        prabirshrestha/vim-lsp ; do \
+      git clone --depth 1 "https://github.com/${repo}.git" "$P/$(basename ${repo})"; \
+    done; \
+    git clone --depth 1 https://github.com/junegunn/fzf.git /root/.fzf && \
+    /root/.fzf/install --bin && \
+    ln -s /root/.fzf/bin/fzf /usr/local/bin/fzf; \
+    rm -rf "$P"/*/.git /root/.fzf/.git; \
+    vim -es -u NONE -N -c 'set rtp+=/root/.vim/pack/ceph/start/*' \
+        -c 'packloadall | silent! helptags ALL' -c 'qa!' || true; \
+    mkdir -p /root/.cache/vim/tags
+
+ADD vimrc.ceph /root/.vimrc
+
+# ---------------------------------------------------------------------------
 # Prometheus node_exporter
 # Install the latest stable binary from the official release archive.
 # Version pinned here; update NODE_EXPORTER_VERSION as new releases land.

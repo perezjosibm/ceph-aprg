@@ -81,7 +81,7 @@
     },
     {
       "tracker": "83535",
-      "pattern": [  "crimson::os::seastore::LBAMapping::get_intermediate_offset" ],
+      "pattern": [  "crimson::os::seastore::LBAMapping::get_intermediate_offset() const: Assertion `get_intermediate_key() + get_length() <= get_intermediate_base() + get_intermediate_length()' failed." ],
         "description": "SeaStore: crashed due to unexpected indirect_cursor",
         "status": "open"
     },

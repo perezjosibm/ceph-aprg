@@ -42,3 +42,5 @@ PS1=$ORANGE'\u@\h'$COLOFF':'$LBLUE'\w\n'$COLOFF$RED'[\t]$'$LGREEN'$(giprompt)'$C
 function pfilt () {
   time for x in *perf.out; do y=${x/perf.out/scripted.gz}; perf script -i $x | c++filt | gzip -9 > $y; mv $x /tmp/done/; echo "$x ... done"; done
 }
+# Auxiliar to use vim for paging git show:
+# # git config --global core.pager 'vim -R -'
