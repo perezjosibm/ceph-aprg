@@ -30,11 +30,12 @@
 
 [color "diff"]
     whitespace = red reverse
-
+[pager]
+        show =  vim -R -
 [core]
     whitespace=fix,-indent-with-non-tab,trailing-space,cr-at-eol
     #pager = 'vim -R -c "set ft=man" -c "set bt=man" -c "set tw=0" -c "set nomore"'
-    pager = 'vim -R -'
+    #pager = 'vim -R -'
 
 #Add aliases to your ~/.gitconfig file:
 

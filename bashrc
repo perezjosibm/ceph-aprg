@@ -21,6 +21,7 @@ alias rm='rm -i'
 alias cp='cp -i'
 alias mv='mv -i'
 alias psf='ps ax --forest'
+alias lnav='TERM=tmux-256color lnav'
 
 export LSCOLORS="gxfxbEaEBxxEhEhBaDaCaD"
 export HISTSIZE=32768;
@@ -44,3 +45,4 @@ function pfilt () {
 }
 # Auxiliar to use vim for paging git show:
 # # git config --global core.pager 'vim -R -'
+#alias git-show='git show --color=always | vim -R -'
